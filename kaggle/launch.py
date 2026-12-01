@@ -172,7 +172,19 @@ def push(account, notebook, metadata, accelerator=None):
         command = ['kernels', 'push', '-p', str(folder)]
         if accelerator:
             command += ['--accelerator', accelerator]
-        return account.kaggle(*command).returncode
+        result = account.kaggle_quiet(*command)
+    return push_outcome(account.username, result)
+
+
+def push_outcome(username, result):
+    """0 if Kaggle accepted the push, else 1. The CLI can print an HTTP error
+    (409 Conflict, for example) and still exit with 0, so its words decide."""
+    text = (result.stdout or '') + (result.stderr or '')
+    print('\n'.join(l for l in text.splitlines() if 'Warning' not in l))
+    if result.returncode == 0 and 'successfully pushed' in text:
+        return 0
+    print(f"{username}: PUSH FAILED, nothing was launched on this account", file=sys.stderr)
+    return 1
 
 
 def checked_commit(args):
@@ -219,8 +231,7 @@ def launch(args):
     hub = hub_repo(args, accounts)
     plan = {'date': time.strftime('%Y-%m-%d %H:%M'), 'commit': commit, 'hub': hub,
             'runs': args.runs, 'seeds': args.seeds, 'epochs': args.epochs,
-            'smoke': args.smoke, 'slug': args.slug, 'shares': {}}
-    failures = 0
+            'smoke': args.smoke, 'slug': args.slug, 'shares': {}, 'failed': []}
     for index, account in enumerate(accounts):
         shard = f"{index}/{len(accounts)}" if len(accounts) > 1 else ''
         plan['shares'][account.username] = shard or 'all'
@@ -235,11 +246,13 @@ def launch(args):
             publish_token_dataset(account, replace=args.refresh_token)
             notebook = notebook_with_settings(settings_cell(args, hub, shard, commit))
             metadata = kernel_metadata(account.username, args.slug)
-            failures += push(account, notebook, metadata, args.accelerator) != 0
+            if push(account, notebook, metadata, args.accelerator) != 0:
+                plan['failed'].append(account.username)
     if not args.dry_run:
         PLAN.write_text(json.dumps(plan, indent=1))
-        print(f"plan written to {PLAN.relative_to(REPO)}")
-    return 1 if failures else 0
+        print(f"plan written to {PLAN.relative_to(REPO)}"
+              + (f" (push failed: {', '.join(plan['failed'])})" if plan['failed'] else ''))
+    return 1 if plan['failed'] else 0
 
 
 def status(args):
