@@ -33,6 +33,12 @@ case "$GROUP" in
   *) echo "unknown group: $GROUP (focus focus_abl focus_m core ablation mstudy patch base ms lowres hires lowdata misc)"; exit 1 ;;
 esac
 echo "group $GROUP, seed $SEED: ${#RUNS[@]} jobs"
+
+## Modify
 for r in "${RUNS[@]}"; do
-  IPS_SEEDS="$SEED" sbatch -J "v3_${r}_s${SEED}" run-ips-suite-v3.sh "$r"
+    echo "=========================================="
+    echo "Running experiment: $r (seed=$SEED)"
+    echo "=========================================="
+
+    IPS_SEEDS="$SEED" bash run-ips-suite-v3.sh "$r"
 done
