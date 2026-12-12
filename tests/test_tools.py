@@ -228,10 +228,14 @@ def test_analysis_registry_commands():
     assert 'aggregate' in registry
     paths = {'python': 'py', 'results': '/r', 'artifacts': '/a', 'out': '/o'}
     for name, spec in registry.items():
-        assert set(spec['needs']) <= {'results', 'artifacts'}, name
+        # whole trees or sub-folders of them (a probe downloads one model, not all)
+        assert all(n.split('/')[0] in {'results', 'artifacts'} and '..' not in n
+                   for n in spec['needs']), name
         assert '{' not in ' '.join(run_analysis.command_for(spec, paths)), name
         assert '{' not in run_analysis.fill(spec['outputs'], paths), name
     assert run_analysis.hub_patterns(['results']) == ['ips-suite-v3/results/**']
+    assert run_analysis.hub_patterns(['artifacts/ddr_ips66/checkpoints']) == \
+        ['ips-suite-v3/artifacts/ddr_ips66/checkpoints/**']
     assert run_analysis.command_for(registry['aggregate'], paths)[:3] == \
         ['py', 'aggregate-ips-suite-v3.py', '/r']
 

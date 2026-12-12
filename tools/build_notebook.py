@@ -20,7 +20,9 @@ REPO = Path(__file__).resolve().parents[1]
 PACKAGE = REPO / 'src' / 'ips_suite'
 NOTEBOOK = REPO / 'ips-suite-v3.ipynb'
 ANALYSIS_NOTEBOOK = REPO / 'ips-suite-v3-analysis.ipynb'
-ANALYSIS_FILES = ['aggregate-ips-suite-v3.py', 'analysis/registry.json', 'analysis/run_analysis.py']
+ANALYSIS_FILES = ['aggregate-ips-suite-v3.py', 'analysis/registry.json', 'analysis/run_analysis.py',
+                  'analysis/probe_lib.py', 'analysis/probe_common.py', 'analysis/probe_costs.py',
+                  'analysis/probe_positions.py', 'analysis/probe_indexer.py']
 MODULE_ORDER = [
     '__init__',
     'config/__init__', 'config/environment', 'config/experiments',

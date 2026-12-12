@@ -222,7 +222,7 @@ def launch_analysis(args):
     if args.dry_run:
         return 0
     publish_token_dataset(account, replace=args.refresh_token)
-    return push(account, notebook, metadata)
+    return push(account, notebook, metadata, args.accelerator)
 
 
 def launch(args):

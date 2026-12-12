@@ -1,10 +1,70 @@
 {
   "aggregate": {
     "description": "tables, confidence intervals, paired comparisons, setup checks",
-    "needs": ["results"],
+    "needs": [
+      "results"
+    ],
     "gpu": false,
     "datasets": false,
-    "command": ["{python}", "aggregate-ips-suite-v3.py", "{results}", "--boot", "2000"],
+    "command": [
+      "{python}",
+      "aggregate-ips-suite-v3.py",
+      "{results}",
+      "--boot",
+      "2000"
+    ],
     "outputs": "{results}/_aggregate"
+  },
+  "probe-costs": {
+    "description": "design probe 1: memory and time of IPS 66 and of the indexer design, random images",
+    "needs": [
+      "results/ddr_ips66/experiments"
+    ],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_costs.py",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
+  },
+  "probe-positions": {
+    "description": "design probe 2: trained IPS 66 with its own, random, oracle and free positions (validation)",
+    "needs": [
+      "artifacts/ddr_ips66/checkpoints",
+      "results/ddr_ips66/experiments"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_positions.py",
+      "--artifacts",
+      "{artifacts}",
+      "--results",
+      "{results}",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
+  },
+  "probe-indexer": {
+    "description": "design probe 3: tiny indexers distilled from the attention of IPS 66 (train/validation)",
+    "needs": [
+      "artifacts/ddr_ips66/checkpoints"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_indexer.py",
+      "--artifacts",
+      "{artifacts}",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }
