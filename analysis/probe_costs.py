@@ -47,19 +47,19 @@ def alloc():
 def reset():
     if CUDA:
         torch.cuda.synchronize()
-        reset()
+        torch.cuda.reset_peak_memory_stats()
 
 
 def maxmem():
     if not CUDA:
         return float('nan')
     torch.cuda.synchronize()
-    return maxmem()
+    return torch.cuda.max_memory_allocated() / MB
 
 
 def empty():
     if CUDA:
-        empty()
+        torch.cuda.empty_cache()
 
 
 class GatedAttentionHead(nn.Module):

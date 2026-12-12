@@ -57,3 +57,19 @@ def test_design_selects_k_patches_inside_and_separated():
         d = (rc[:, None] - rc[None]).abs().max(-1).values
         # local maxima of a 5 x 5 window are at least 3 cells (24 px) apart
         assert int(d[~torch.eye(10, dtype=torch.bool)].min()) >= 24
+
+
+def test_cost_helpers_call_cuda_once_and_do_not_recurse(monkeypatch):
+    """The CUDA paths cannot run on a laptop: run them against stubs."""
+    C = _load('probe_costs')
+    calls = []
+    monkeypatch.setattr(C, 'CUDA', True)
+    monkeypatch.setattr(C.torch.cuda, 'synchronize', lambda: calls.append('sync'))
+    monkeypatch.setattr(C.torch.cuda, 'reset_peak_memory_stats', lambda: calls.append('reset'))
+    monkeypatch.setattr(C.torch.cuda, 'max_memory_allocated', lambda: 5e6)
+    monkeypatch.setattr(C.torch.cuda, 'empty_cache', lambda: calls.append('empty'))
+    monkeypatch.setattr(C.torch.cuda, 'memory_allocated', lambda: 2e6)
+    C.reset()
+    assert C.maxmem() == 5.0 and C.alloc() == 2.0
+    C.empty()
+    assert calls == ['sync', 'reset', 'sync', 'empty']
