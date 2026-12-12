@@ -114,6 +114,31 @@ flowchart LR
 
 On RSNA: zones of 300 px (16), keep 4, cut into 150 px patches (16), keep 10.
 
+### Indexer selection (`models/indexer.py`, design of 2026-12-12)
+
+IPS scores every candidate patch with its full encoder (no gradient) to keep
+the M best. `IndexerNet` keeps everything else of IPS (encoder, projector,
+training loop) and replaces that scoring by a tiny fully convolutional
+network, the **indexer** (5 convolutions, stride 8, receptive field 111 px,
+16-32-64 channels), which scores the whole image on 8 px cells. The M
+positions are its best grid candidates (`positions='grid'`) or its best local
+maxima anywhere (`positions='free'`, patch centred on the cell, 5 x 5 cell
+window). The aggregator is gated attention with the linear head
+(`aggregator='gated'`, also available to IPS): the logits are
+sum_i a_i (W h_i + b), so each patch's contribution is exact.
+
+The indexer is trained apart, by distillation, with its own optimiser: for
+each training image, KL divergence from the encoder's attention distribution
+over the M selected and `n_explore` random positions (computed without
+gradient, encoder in eval mode) to the indexer's distribution over the same
+positions (idea: the lightning indexer of DeepSeek-V3.2, arXiv:2512.02556).
+Classification never sends gradients to the indexer, and distillation never
+changes the encoder. The first `idx_warmup_epochs` training epochs use random
+positions. Runs: `ddr_ips66_gated` -> `ddr_idx66_grid` -> `ddr_idx66` change
+one part at a time (group `indexer`). Tests: `tests/test_indexer_model.py`.
+Not yet: indexer in tiles, indexer gradient on windows, augmentation of
+patches only.
+
 ### Reference models
 
 | Model                      | What it does                                                | Why it is here                                   |

@@ -6,7 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ips_suite.data.tiling import TileSpec, extract_patches
-from ips_suite.models.attention import Transformer, TransformerSA
+from ips_suite.models.attention import GatedAttention, Transformer, TransformerSA
 from ips_suite.models.encoder import PatchEncoder, ScaleEmbedding
 
 
@@ -24,7 +24,7 @@ class SelectorNet(nn.Module):
         self.shuffle = bool(conf.get('shuffle', True))
         self.scales  = list(conf.scales)
         self.loading = conf.get('loading', 'eager')
-        self.aggregator = conf.get('aggregator', 'cross')     # 'cross' | 'self'
+        self.aggregator = conf.get('aggregator', 'cross')     # 'cross' | 'self' | 'gated'
         self.selection = conf.get('selection', 'attention')   # 'attention' | 'random'
 
         self.spec = TileSpec(conf.img_size, self.scales, device)
@@ -55,7 +55,9 @@ class SelectorNet(nn.Module):
         self.scale_emb = (ScaleEmbedding(conf.D, len(self.scales))
                           if self.use_scale_emb else None)
 
-        if self.aggregator == 'self':
+        if self.aggregator == 'gated':
+            self.transf = GatedAttention(conf.D, conf.get('D_att', 128), conf.dropout)
+        elif self.aggregator == 'self':
             self.transf = TransformerSA(
                 conf.H, conf.D, conf.D_k, conf.D_v,
                 conf.D_inner, conf.attn_dropout, conf.dropout)

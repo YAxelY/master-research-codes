@@ -43,7 +43,7 @@ def evaluate_split(net, ds, conf, split, criterion, save=True, tag=''):
         a = out['attn'][:, :conf.M]
         met['attn_top1_share'] = float(np.mean(a.max(1) / np.maximum(a.sum(1), 1e-12)))
     maps = out['maps']
-    if split == 'test' and maps is None and conf.model in ('selector', 'hierarchical'):
+    if split == 'test' and maps is None and conf.model in ('selector', 'hierarchical', 'indexer'):
         t0 = time.perf_counter()
         sm = score_maps(net, ds, conf)
         if sm is not None:

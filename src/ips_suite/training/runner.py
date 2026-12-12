@@ -44,7 +44,7 @@ def _conf_dict(conf):
 
 def post_training(net, conf, criterion, ds_val, ds_test, tag=''):
     """Everything measured with the weights of the best epoch."""
-    is_sel = conf.model in ('selector', 'hierarchical')
+    is_sel = conf.model in ('selector', 'hierarchical', 'indexer')
     out = {}
     val_m, val_o = evaluate_split(net, ds_val, conf, 'val', criterion, tag=tag)
     test_m, test_o = evaluate_split(net, ds_test, conf, 'test', criterion, tag=tag)
@@ -153,6 +153,8 @@ def run(name, seed, n_epoch=None):
         train_loader.generator.manual_seed(seed_of_epoch)
         if hasattr(net, 'reseed'):
             net.reseed(seed_of_epoch)
+        if hasattr(net, 'set_epoch'):          # IndexerNet: random positions in warm-up
+            net.set_epoch(ep)
         tr = run_epoch(net, train_loader, conf, device, optimizer, ep,
                        criterion, is_base)
         if not is_base:
@@ -166,6 +168,8 @@ def run(name, seed, n_epoch=None):
                         'train': tr_m, 'val': va_m,
                         'prof': {**tr['prof'].summary('train_'),
                                  **va['prof'].summary('val_')}})
+        if hasattr(net, 'pop_log'):            # IndexerNet: distillation of the indexer
+            history[-1]['indexer'] = net.pop_log()
 
         score, shown = va_m.get(key, va_m['accuracy']), key
         if isinstance(score, float) and math.isnan(score):

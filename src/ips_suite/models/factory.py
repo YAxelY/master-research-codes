@@ -7,6 +7,7 @@ from ips_suite.data.datasets import build_loader
 from ips_suite.config.environment import device
 from ips_suite.models.batching import _embed_single
 from ips_suite.models.cascade import HMSIPSNet
+from ips_suite.models.indexer import IndexerNet
 from ips_suite.models.reference import BaselineNet, MILNet
 from ips_suite.models.selector import SelectorNet
 
@@ -18,6 +19,8 @@ def build_model(conf, device):
         return HMSIPSNet(conf, device).to(device)
     if conf.model == 'selector':
         return SelectorNet(conf, device).to(device)
+    if conf.model == 'indexer':
+        return IndexerNet(conf, device).to(device)
     if conf.model == 'mil':
         return MILNet(conf, device).to(device)
     raise ValueError(conf.model)
@@ -67,7 +70,7 @@ def cost_report(conf, net, verbose=True):
               f"({c['explore_encoded_px']/hw:.2f} x image)")
         print(f"  pixels, training   : {c['exploit_px_max']/1e6:.3f} M "
               f"({100*c['exploit_px_max']/hw:.1f} % of the image)")
-        if conf.model in ('selector', 'hierarchical'):
+        if conf.model in ('selector', 'hierarchical', 'indexer'):
             print(f"  feature maps       : {c['feature_maps']}")
             print(f"  (M+I) patches      : {c['patch_bytes']/1e6:.1f} MB "
                   f"+ image {c['image_bytes']/1e6:.1f} MB")

@@ -201,6 +201,22 @@ reg('rsna_h300_150_tc', RSNA_BASE, 'hierarchical', 'focus_abl,ablation', 'coarse
     cascade=[300, 150], M_keep=[4], train_coarse=4)
 
 
+# ------------------------------------------------------------------ indexer
+# Design of 2026-12-12 (topic: own-work/designs/2026-12-12_indexer-selection).
+# A chain that changes ONE architectural part at a time, same training loop:
+#   ddr_ips66 (focus) -> ddr_ips66_gated : the aggregator (gated attention)
+#   -> ddr_idx66_grid : the selector (tiny indexer, same 196 grid positions)
+#   -> ddr_idx66      : the positions (free, local maxima of the indexer)
+IDX = dict(aggregator='gated', indexer_widths=(16, 32, 64), nms_cells=5,
+           n_explore=16, idx_warmup_epochs=2, idx_lr=1e-3)
+reg('ddr_ips66_gated', DDR_BASE, 'selector', 'indexer', 'IPS 66, gated attention', scales=[66],
+    aggregator='gated')
+reg('ddr_idx66_grid', DDR_BASE, 'indexer', 'indexer', 'indexer, grid positions', scales=[66],
+    positions='grid', **IDX)
+reg('ddr_idx66', DDR_BASE, 'indexer', 'indexer', 'indexer, free positions', scales=[66],
+    positions='free', **IDX)
+
+
 # ------------------------------------------------------------------ ablations
 # Every selector of focus and of core (IPS, MS-IPS, H-MS-IPS, both data sets)
 # is also trained with the self-attention aggregator and with random selection.

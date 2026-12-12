@@ -146,3 +146,30 @@ class TransformerSA(nn.Module):
     def forward(self, x):
         out, _ = self.sa(x)
         return self.mlp(out).mean(dim=1, keepdim=True)    # (B, 1, D)
+
+
+# ------------------------------------------------------------------
+# Gated attention pooling (Ilse et al., ICML 2018), for the design of
+# 2026-12-12. With the linear head of SelectorNet the logits are
+#     z = W (sum_i a_i h_i) + b = sum_i a_i (W h_i + b)    (sum_i a_i = 1)
+# so the contribution of patch i to class c is exactly a_i (W h_i + b)_c.
+# Same interface as Transformer: forward -> (B, 1, D); get_scores -> (B, L)
+# weights; get_logits -> (B, L) scores before the softmax.
+# ------------------------------------------------------------------
+class GatedAttention(nn.Module):
+    def __init__(self, D, D_att=128, dropout=0.1):
+        super().__init__()
+        self.V = nn.Linear(D, D_att)
+        self.U = nn.Linear(D, D_att)
+        self.w = nn.Linear(D_att, 1)
+        self.dropout = nn.Dropout(dropout)
+
+    def get_logits(self, x):
+        return self.w(torch.tanh(self.V(x)) * torch.sigmoid(self.U(x)))[..., 0]
+
+    def get_scores(self, x):
+        return torch.softmax(self.get_logits(x), dim=-1)
+
+    def forward(self, x):
+        a = self.get_scores(x)                                    # (B, L)
+        return torch.bmm(a.unsqueeze(1), self.dropout(x))         # (B, 1, D)

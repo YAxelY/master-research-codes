@@ -72,6 +72,13 @@ PAIRS = [
     ('ddr_r1792_ips128', 'ddr_ips128', 'twice the resolution, same memory'),
     ('ddr_r1792_ips128', 'ddr_base896', 'IPS at 1792 px against the full image at 896 px'),
     ('ddr_ms128_64_rs', 'ddr_ms128_64', 'resampled against native'),
+    # indexer design (2026-12-12): one architectural part at a time
+    ('ddr_ips66_gated', 'ddr_ips66', 'aggregator: gated attention against the IPS transformer'),
+    ('ddr_idx66_grid', 'ddr_ips66_gated', 'selector: tiny indexer against the encoder, same grid'),
+    ('ddr_idx66', 'ddr_idx66_grid', 'positions: free against the grid'),
+    ('ddr_idx66', 'ddr_ips66_gated', 'selector and positions against IPS with the same aggregator'),
+    ('ddr_idx66', 'ddr_ips66', 'the whole design against IPS'),
+    ('ddr_idx66', 'ddr_base896', 'the whole design against the full image'),
 ]
 
 

@@ -1,0 +1,202 @@
+"""IndexerNet: a tiny indexer chooses where, the encoder looks only there.
+
+Design of 2026-12-12 (topic: own-work/designs/2026-12-12_indexer-selection).
+Same encoder, projector, aggregator interface and training loop as IPS
+(SelectorNet); only the selection differs:
+
+  IPS          every candidate patch goes through the encoder (no gradient),
+               the M best by attention are kept
+  IndexerNet   a tiny fully convolutional network (the indexer) scores the
+               image on a grid of 8 px cells; the M best positions are kept,
+               either among the IPS grid ('grid') or anywhere ('free': local
+               maxima of the score map, patch centred on the cell)
+
+The indexer is trained apart, by distillation: for each training image the
+target is the distribution of the encoder's attention logits over the M
+selected positions and n_explore random ones (no gradient), and the indexer's
+own distribution over the same positions follows it (KL divergence), with its
+own optimiser. It is never trained by the classification loss, and the
+classification never receives its gradients. Idea of the training: the
+lightning indexer of DeepSeek-V3.2 (arXiv:2512.02556), trained by KL
+divergence to match the main attention; the random positions are added so that
+the indexer also learns where nothing is.
+
+During the first `idx_warmup_epochs` training epochs the M positions are drawn
+at random (the indexer still learns from them); evaluation always uses the
+indexer.
+
+Not in this version (see the design document): reading the image in tiles,
+the indexer gradient on windows only, augmentation of patches only.
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from ips_suite.models.selector import SelectorNet
+
+STRIDE = 8                      # output stride of the indexer, px
+
+
+class Indexer(nn.Module):
+    """3 strided convolutions (stride 8) and 2 dilated ones (dilation 2 and 4):
+    receptive field 111 px. One score per 8 x 8 cell."""
+
+    def __init__(self, widths=(16, 32, 64), n_in=3):
+        super().__init__()
+        c1, c2, c3 = widths
+
+        def block(i, o, s=1, d=1):
+            return [nn.Conv2d(i, o, 3, s, padding=d, dilation=d, bias=False),
+                    nn.BatchNorm2d(o), nn.ReLU(inplace=True)]
+        self.body = nn.Sequential(*block(n_in, c1, 2), *block(c1, c2, 2), *block(c2, c3, 2),
+                                  *block(c3, c3, 1, 2), *block(c3, c3, 1, 4),
+                                  nn.Conv2d(c3, 1, 1))
+
+    def forward(self, x):                       # (B, C, H, W) -> (B, H/8, W/8)
+        return self.body(x)[:, 0]
+
+
+class IndexerNet(SelectorNet):
+
+    def __init__(self, conf, device):
+        if len(conf.scales) != 1:
+            raise ValueError("IndexerNet: one patch size")
+        super().__init__(conf, device)
+        self.indexer = Indexer(tuple(conf.get('indexer_widths', (16, 32, 64))), conf.n_chan_in)
+        self.positions = conf.get('positions', 'free')               # 'free' | 'grid'
+        if self.positions not in ('free', 'grid'):
+            raise ValueError(f"positions: {self.positions}")
+        self.nms_cells = int(conf.get('nms_cells', 5))               # odd window of local maxima
+        self.n_explore = int(conf.get('n_explore', 16))
+        self.warmup_epochs = int(conf.get('idx_warmup_epochs', 2))
+        self.epoch = 0
+        self.idx_opt = torch.optim.AdamW(self.indexer.parameters(),
+                                         lr=float(conf.get('idx_lr', 1e-3)), weight_decay=1e-4)
+        self._kl = []
+
+    # ------------------------------------------------------------ helpers
+    @property
+    def p(self):
+        return self.spec.sizes[0]
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def pop_log(self):
+        """Mean distillation KL since the last call (None if none)."""
+        out = {'indexer_kl': (sum(self._kl) / len(self._kl)) if self._kl else None,
+               'indexer_steps': len(self._kl)}
+        self._kl = []
+        return out
+
+    def cells_of(self, rc, shape):
+        """Cell holding the centre of each patch (top-left rc (n, 2))."""
+        c = torch.div(rc + self.p // 2, STRIDE, rounding_mode='floor')
+        return torch.stack([c[:, 0].clamp(0, shape[0] - 1), c[:, 1].clamp(0, shape[1] - 1)], 1)
+
+    def _with_sid(self, rc):
+        return torch.cat([torch.zeros(rc.shape[0], 1, dtype=torch.long, device=rc.device), rc], 1)
+
+    def free_top(self, s, H, W, k):
+        """k local maxima of the score map s (h, w) among the cells whose patch,
+        centred on the cell centre, lies inside the image. Top-left corners."""
+        p, h = self.p, self.p // 2
+        cy = torch.arange(s.shape[0], device=s.device) * STRIDE + STRIDE // 2
+        cx = torch.arange(s.shape[1], device=s.device) * STRIDE + STRIDE // 2
+        inside = (((cy >= h) & (cy - h + p <= H))[:, None]
+                  & ((cx >= h) & (cx - h + p <= W))[None, :])
+        n = self.nms_cells
+        loc = (s == F.max_pool2d(s[None, None], n, 1, n // 2)[0, 0]) & inside
+        flat = torch.where(loc, s, torch.full_like(s, -float('inf'))).flatten()
+        k = min(k, int(loc.sum()))
+        top = flat.topk(k).indices
+        w = s.shape[1]
+        return torch.stack([top // w * STRIDE + STRIDE // 2 - h,
+                            top % w * STRIDE + STRIDE // 2 - h], 1)
+
+    def random_positions(self, n, H, W, device):
+        """n random positions: grid candidates ('grid') or free inside the image."""
+        if self.positions == 'grid':
+            pool = self.spec.candidates
+            idx = torch.randperm(int(pool.shape[0]), generator=self._gen)[:n]
+            return pool[idx.to(pool.device)][:, 1:].to(device)
+        r = torch.randint(0, H - self.p + 1, (n,), generator=self._gen)
+        c = torch.randint(0, W - self.p + 1, (n,), generator=self._gen)
+        return torch.stack([r, c], 1).to(device)
+
+    # ---------------------------------------------------------- selection
+    @torch.no_grad()
+    def index_scores(self, img):
+        was = self.indexer.training
+        self.indexer.eval()
+        s = self.indexer(img.unsqueeze(0).to(self.device))[0]
+        self.indexer.train(was)
+        return s
+
+    @torch.no_grad()
+    def select_rc(self, img):
+        """Top-left corners (M, 2) chosen by the indexer."""
+        s = self.index_scores(img)
+        H, W = img.shape[1:]
+        if self.positions == 'grid':
+            cand = self.spec.candidates[:, 1:].to(s.device)
+            cells = self.cells_of(cand, s.shape)
+            sc = s[cells[:, 0], cells[:, 1]]
+            return cand[sc.topk(min(self.M, int(cand.shape[0]))).indices]
+        return self.free_top(s, H, W, self.M)
+
+    def ips(self, img, return_stages=False):
+        """Selection for one image (C, H, W); in training mode also one
+        distillation step of the indexer."""
+        H, W = img.shape[1:]
+        if self.training and self.epoch < self.warmup_epochs:
+            rc = self.random_positions(self.M, H, W, self.device)
+        elif self.selection == 'random':
+            rc = self.random_positions(self.M, H, W, self.device)
+        else:
+            rc = self.select_rc(img)
+        if self.training:
+            self.distill(img, rc)
+        keep = self._with_sid(rc.to(self.device))
+        return (keep, [keep]) if return_stages else keep
+
+    def distill(self, img, rc):
+        """One KL step: indexer distribution -> encoder attention distribution
+        over the selected and n_explore random positions."""
+        H, W = img.shape[1:]
+        allrc = torch.cat([rc.to(self.device),
+                           self.random_positions(self.n_explore, H, W, self.device)], 0)
+        mods = [self.encoder, self.projector, self.transf]
+        was = [m.training for m in mods]
+        for m in mods:
+            m.eval()
+        with torch.no_grad():
+            target = self.transf.get_logits(self.embed_coords(img, self._with_sid(allrc)).unsqueeze(0))[0]
+        for m, w in zip(mods, was):
+            m.train(w)
+        with torch.enable_grad():
+            self.indexer.train()
+            s = self.indexer(img.unsqueeze(0).to(self.device))[0]
+            cells = self.cells_of(allrc, s.shape)
+            q = F.log_softmax(s[cells[:, 0], cells[:, 1]].float(), 0)
+            loss = F.kl_div(q, F.softmax(target.float(), 0), reduction='sum')
+            self.idx_opt.zero_grad(set_to_none=True)
+            loss.backward()
+            self.idx_opt.step()
+            self.idx_opt.zero_grad(set_to_none=True)   # the main optimiser never sees them
+        self._kl.append(float(loss.detach()))
+
+    @torch.no_grad()
+    def score_map(self, img):
+        """Indexer score at the centre of every grid candidate (for heatmaps),
+        in the order of spec.candidates."""
+        s = self.index_scores(img)
+        cells = self.cells_of(self.spec.candidates[:, 1:].to(s.device), s.shape)
+        return s[cells[:, 0], cells[:, 1]].float().cpu().numpy()
+
+    # ------------------------------------------------------------- costs
+    @property
+    def explore_encoded_pixels(self):
+        """No candidate patch enters the encoder during the selection."""
+        return 0
