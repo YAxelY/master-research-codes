@@ -10,6 +10,7 @@ from ips_suite.models.cascade import HMSIPSNet
 from ips_suite.models.indexer import IndexerNet
 from ips_suite.models.reference import BaselineNet, MILNet
 from ips_suite.models.selector import SelectorNet
+from ips_suite.models.support import SupportNet
 
 
 def build_model(conf, device):
@@ -21,6 +22,8 @@ def build_model(conf, device):
         return SelectorNet(conf, device).to(device)
     if conf.model == 'indexer':
         return IndexerNet(conf, device).to(device)
+    if conf.model == 'support':
+        return SupportNet(conf, device).to(device)
     if conf.model == 'mil':
         return MILNet(conf, device).to(device)
     raise ValueError(conf.model)
@@ -41,6 +44,14 @@ def cost_report(conf, net, verbose=True):
         s = int(conf.get('baseline_size', conf.img_size)) ** 2
         c.update(n_candidates=0, explore_px=0, explore_encoded_px=0,
                  exploit_px_max=s, patch_bytes=0, feature_maps='')
+    elif conf.model == 'support':
+        # the scorer reads every pixel; no candidate enters the encoder to
+        # select; the windows encoded with gradient vary per image, up to
+        # max_windows (or the whole image)
+        n_max = net.max_windows or (-(-conf.img_size // net.p)) ** 2
+        c.update(n_candidates=int(net.G ** 2), explore_px=hw, explore_encoded_px=0,
+                 exploit_px_max=int(n_max * net.p ** 2), patch_bytes=0,
+                 feature_maps=f"{net.p}px->{net.encoder.feature_map_size(net.p)}x{net.encoder.feature_map_size(net.p)}")
     elif conf.model == 'mil':
         p = net.p
         c.update(n_candidates=int(net.spec.N), explore_px=0, explore_encoded_px=0,
@@ -94,7 +105,7 @@ def efficiency_profile(conf, net):
     img = torch.randn(conf.n_chan_in, conf.img_size, conf.img_size, device=device)
     try:
         with torch.no_grad():
-            if conf.model in ('baseline', 'mil'):
+            if conf.model in ('baseline', 'mil', 'support'):
                 with FlopCounterMode(display=False) as fc:
                     net(img.unsqueeze(0))
                 out['gflops_infer'] = fc.get_total_flops() / 1e9

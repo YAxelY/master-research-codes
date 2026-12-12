@@ -1,0 +1,357 @@
+"""Tests of SupportNet (design v3, own-work/designs/2026-12-12_sparse-support).
+
+Each test checks one property of the design document (§4, P1 to P12);
+CPU, random weights, small images, float64 where a test compares two
+computations that should be equal.
+"""
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip('torch')
+REPO = Path(__file__).resolve().parents[1]
+os.environ.setdefault('IPS_PRETRAINED', '0')
+os.environ.setdefault('IPS_WORK', str(Path(os.environ.get('TMPDIR', '/tmp')) / 'ips-test-work'))
+sys.path.insert(0, str(REPO / 'src'))
+
+from ips_suite.config.experiments import make_conf                  # noqa: E402
+from ips_suite.evaluation.metrics import IPSLoss                    # noqa: E402
+from ips_suite.models.factory import build_model                    # noqa: E402
+from ips_suite.models.support import (components, sparsemax, sparsemax_tau,  # noqa: E402
+                                      sparsemax_tau_streamed, windows_of)
+
+DEV = torch.device('cpu')
+
+
+def small(seed=0, double=True, **kw):
+    """ddr_sup64 shrunk: 128 px images, windows of 2 cells (16 px)."""
+    torch.manual_seed(seed)
+    conf = make_conf('ddr_sup64', 42)
+    conf.pretrained = False
+    settings = dict(img_size=128, win_cells=2, scorer_depth=2, scorer_width=8,
+                    D=16, max_windows=None, enc_chunk=3, tile_cells=5)
+    settings.update(kw)
+    for k, v in settings.items():
+        setattr(conf, k, v)
+    net = build_model(conf, DEV)
+    if double:
+        net = net.double()
+    return conf, net
+
+
+def image(seed=0, S=128, double=True):
+    x = torch.randn(3, S, S, generator=torch.Generator().manual_seed(seed))
+    return x.double() if double else x
+
+
+# ---------------------------------------------------------------- P1, P2
+def test_P1_tiled_scores_equal_whole_image():
+    _, net = small()
+    x = image()
+    whole = net.score_grid(x, tile=net.G)
+    for t in (1, 3, 5, 7):
+        assert torch.allclose(net.score_grid(x, tile=t), whole, atol=1e-12)
+
+
+def test_P2_cell_score_depends_only_on_its_window():
+    _, net = small()
+    x = image()
+    z = net.score_grid(x)
+    rf, cs, h = net.scorer.receptive_field, net.cell, net.scorer.halo_px
+    assert rf == cs * (1 + 2 * net.scorer.depth)
+    r, c = 8, 8                                   # cell (8, 8): pixels [64 - h, 72 + h)
+    y = x.clone()
+    y[:, r * cs - h - 1, :] += 10.0               # one row just outside the window
+    y[:, :, c * cs + cs + h] += 10.0              # one column just outside
+    assert torch.equal(net.score_grid(y)[r, c], z[r, c])
+    y = x.clone()
+    y[:, r * cs - h, c * cs - h] += 10.0          # its top-left corner pixel
+    assert not torch.equal(net.score_grid(y)[r, c], z[r, c])
+
+
+# ------------------------------------------------------------ P3, P4: sparsemax
+def _project_simplex(z):
+    """Euclidean projection on the simplex by bisection, independent of the
+    sort formula (the definition of sparsemax, Martins & Astudillo 2016)."""
+    lo, hi = float(z.min()) - 1, float(z.max())
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if float((z - mid).clamp(min=0).sum()) > 1:
+            lo = mid
+        else:
+            hi = mid
+    return (z - (lo + hi) / 2).clamp(min=0)
+
+
+def test_P3_sparsemax_threshold_matches_definition_and_streams():
+    g = torch.Generator().manual_seed(1)
+    for n, scale in ((1, 1.0), (5, 0.1), (500, 1.0), (500, 30.0), (4000, 3.0)):
+        z = torch.randn(n, generator=g, dtype=torch.float64) * scale
+        tau = sparsemax_tau(z)
+        a = (z - tau).clamp(min=0)
+        assert abs(float(a.sum()) - 1) < 1e-9 and bool((a >= 0).all())
+        assert torch.allclose(a, _project_simplex(z), atol=1e-8)
+        chunks = lambda: torch.split(z, 37)                          # noqa: E731
+        tau_s, n_pass = sparsemax_tau_streamed(chunks)
+        assert abs(tau_s - tau) < 1e-9, (n, scale, tau, tau_s)
+        assert n_pass < 80
+    z = torch.tensor([2.0, 2.0, 2.0, -1.0], dtype=torch.float64)        # ties
+    assert abs(sparsemax_tau_streamed(lambda: [z])[0] - sparsemax_tau(z)) < 1e-12
+
+
+def test_P3b_support_size_is_set_by_the_scores():
+    g = torch.Generator().manual_seed(2)
+    z = torch.randn(1000, generator=g, dtype=torch.float64)
+    sizes = [int(((z * s) > sparsemax_tau(z * s)).sum()) for s in (0.01, 0.3, 3.0, 30.0)]
+    assert sizes == sorted(sizes, reverse=True) and sizes[0] > 10 * sizes[-1] >= 10
+
+
+def test_P4_sparsemax_gradient_is_the_analytic_jacobian():
+    g = torch.Generator().manual_seed(3)
+    z = (torch.randn(50, generator=g, dtype=torch.float64) * 2).requires_grad_(True)
+    J = torch.autograd.functional.jacobian(sparsemax, z)
+    s = (sparsemax(z) > 0).double()
+    Jt = torch.diag(s) - torch.outer(s, s) / s.sum()                  # Martins & Astudillo, Eq. 12
+    assert torch.allclose(J, Jt, atol=1e-12)
+
+
+# ---------------------------------------------------------- P5: regions, windows
+def test_P5_components_match_scipy_8_neighbourhood():
+    ndi = pytest.importorskip('scipy.ndimage')
+    rng = np.random.default_rng(4)
+    for p in (0.05, 0.2, 0.5):
+        m = rng.random((40, 37)) < p
+        lab, n = components(m)
+        ref, nr = ndi.label(m, structure=np.ones((3, 3)))
+        assert n == nr
+        # same partition up to renaming
+        pairs = set(zip(lab[m].tolist(), ref[m].tolist()))
+        assert len(pairs) == n
+
+
+def test_P5b_windows_partition_the_support():
+    rng = np.random.default_rng(5)
+    m = rng.random((30, 30)) < 0.15
+    lab, _ = components(m)
+    rc = np.stack(np.nonzero(m), 1)
+    for k in (1, 2, 3, 8):
+        win_rc, win_reg, cell_win = windows_of(rc, lab[m], k)
+        d = rc - win_rc[cell_win]
+        assert bool(((d >= 0) & (d < k)).all())                     # the window holds its cell
+        assert bool((win_reg[cell_win] == lab[m]).all())            # one region per window
+        assert bool((win_rc >= 0).all())
+        assert len(np.unique(cell_win)) == len(win_rc)              # no empty window
+    # a lone cell sits in the middle of its window
+    win_rc, _, _ = windows_of(np.array([[10, 10]]), np.array([1]), 8)
+    assert win_rc.tolist() == [[7, 7]]
+
+
+# --------------------------------------------------------- P6: weights, decision
+def test_P6_weights_recomputed_on_windows_equal_selection():
+    _, net = small()
+    x = image(1)
+    sel = net.select(x)
+    z = net.score_grid(x)
+    A = net.weights(x, sel)
+    assert torch.allclose(A, torch.as_tensor(sel.A), atol=1e-10)
+    assert abs(float(A.detach().sum()) - 1) < 1e-10 and bool((A > 0).all())
+    a = z[sel.rc[:, 0], sel.rc[:, 1]] - sel.tau
+    assert torch.allclose(a, torch.as_tensor(sel.a), atol=1e-10)
+
+
+def test_P7_logits_are_the_sum_of_the_displayed_shares():
+    conf, net = small()
+    net.eval()
+    imgs = torch.stack([image(i) for i in range(2)])
+    logits, _ = net.step(imgs, torch.tensor([0, 3]), IPSLoss(conf.eps), train=False)
+    for rec, lg in zip(net.last, logits):
+        assert torch.allclose(net.b.detach() + rec.contrib.sum(0), lg, atol=1e-12)
+        # per-region shares add up the same way
+        reg = {}
+        for w, g in enumerate(rec.sel.win_region):
+            reg[g] = reg.get(g, 0) + rec.contrib[w]
+        assert torch.allclose(net.b.detach() + sum(reg.values()), lg, atol=1e-12)
+    with torch.no_grad():
+        ref = net(imgs)
+    assert torch.allclose(ref, logits, atol=1e-12)
+
+
+def test_P7b_explanation_shares_sum_to_the_logit_difference():
+    _, net = small()
+    net.eval()
+    x = image(2)
+    sel = net.select(x)
+    with torch.no_grad():
+        f = net.evidence_all(x, sel)
+        lg = net.forward_one(x, sel)
+    c = int(lg.argmax())
+    share = sel.a * (f[:, c] - f.mean(1)).numpy()[sel.cell_win]
+    target = float((lg[c] - lg.mean()) - (net.b[c] - net.b.mean()))
+    assert abs(share.sum() - target) < 1e-10
+    m, c2 = net.explain(x)
+    assert c2 == c and m.shape == (128, 128) and 0 <= m.min() and m.max() <= 1
+
+
+# ------------------------------------------------------- P8: exact training step
+def _grads(net):
+    return {n: (p.grad.clone() if p.grad is not None else torch.zeros_like(p))
+            for n, p in net.named_parameters()}
+
+
+@pytest.mark.parametrize('chunk', [1, 2, 64])
+def test_P8_chunked_two_pass_gradient_equals_whole_graph(chunk):
+    conf, net = small(enc_chunk=chunk)
+    net.train()
+    crit = IPSLoss(conf.eps)
+    imgs = torch.stack([image(i) for i in range(3)])
+    lab = torch.tensor([0, 2, 4])
+    # reference: one graph, plain autograd
+    net.zero_grad(set_to_none=True)
+    sels = [net.select(x) for x in imgs]
+    logits = torch.stack([net.forward_one(x, s) for x, s in zip(imgs, sels)])
+    crit(logits, lab).backward()
+    ref = _grads(net)
+    # the model's own step
+    net.zero_grad(set_to_none=True)
+    lg2, _ = net.step(imgs, lab, crit, train=True)
+    got = _grads(net)
+    assert torch.allclose(lg2, logits.detach(), atol=1e-12)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    # the scorer and the temperature are trained (by the loss, nothing else)
+    assert float(ref['scorer.out.weight'].abs().sum()) > 0
+    assert float(ref['log_beta'].abs()) > 0
+
+
+def test_P8b_encoder_never_sees_more_than_one_chunk():
+    conf, net = small(enc_chunk=2)
+    net.train()
+    sizes = []
+    h = net.encoder.register_forward_hook(lambda m, i, o: sizes.append(i[0].shape[0]))
+    net.step(torch.stack([image(0), image(1)]), torch.tensor([0, 1]), IPSLoss(conf.eps), True)
+    h.remove()
+    assert sizes and max(sizes) <= 2
+
+
+def test_P8c_encoder_batchnorm_frozen_and_no_dropout():
+    _, net = small()
+    net.train()
+    bns = [m for m in net.encoder.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+    assert bns and not any(m.training for m in bns)
+    assert not any(isinstance(m, torch.nn.Dropout) for m in net.modules())
+    assert net.scorer.training
+
+
+# ---------------------------------------------------------- P9: exact stopping
+def test_P9_stopping_rule_never_changes_the_prediction():
+    n_less = 0
+    for seed in range(12):
+        _, net = small(seed=seed, enc_chunk=1)
+        net.eval()
+        with torch.no_grad():
+            net.W.weight.mul_(0.2 + seed)                       # from weak to strong evidence
+            net.b.normal_(0, 0.5)
+        x = image(seed)
+        sel = net.select(x)
+        with torch.no_grad():
+            full = net.forward_one(x, sel)
+            f = net.evidence_all(x, sel)
+        cls, used = net.predict_fast(x)
+        assert cls == int(full.argmax())
+        need = net.needed_windows(torch.as_tensor(sel.A), f)
+        assert used == need <= len(sel.A)
+        n_less += need < len(sel.A)
+        if need > 0:                                            # minimal: one fewer is not decided
+            part = net.b.detach() + (torch.as_tensor(sel.A[:need - 1]).unsqueeze(1) * f[:need - 1]).sum(0)
+            assert not net._decided(part, 1 - float(sel.A[:need - 1].sum()))
+    assert n_less > 0                                           # the rule does stop early
+
+
+# ------------------------------------------------------------ P10: time guard
+def test_P10_cap_keeps_a_valid_sparsemax():
+    _, net = small(max_windows=3, beta_init=1.0)
+    net.train()
+    sel = net.select(image(3))
+    assert sel.capped and len(sel.win_rc) == 3
+    assert abs(sel.A.sum() - 1) < 1e-10 and (sel.a > 0).all()
+    A = net.weights(image(3), sel)
+    assert torch.allclose(A, torch.as_tensor(sel.A), atol=1e-10)
+    assert net.pop_log()['capped_images'] == 1
+
+
+# ---------------------------------------------------------- P11: fair settings
+def test_P11_same_training_settings_as_the_ips_reference():
+    a, b = make_conf('ddr_ips66', 42), make_conf('ddr_sup64', 42)
+    for k in ('dataset', 'img_size', 'B', 'lr', 'wd', 'n_epoch', 'n_epoch_warmup',
+              'eps', 'n_res_blocks', 'pretrained', 'D', 'seed', 'train_frac', 'n_class'):
+        assert a.get(k) == b.get(k), k
+    assert b.cell * b.win_cells == 64
+
+
+def test_P12_evaluation_records_have_fixed_shapes():
+    conf, net = small()
+    net.eval()
+    net.step(torch.stack([image(0), image(1)]), torch.tensor([0, 1]), IPSLoss(conf.eps), False)
+    for rec in net.last:
+        c = net.coords_row(rec)
+        assert c.shape == (net.M, 3) and (c[:len(rec.sel.A), 0] == 0).all()
+        assert net.weight_row(rec).shape == (net.M,)
+        wm = net.weight_map(rec)
+        assert wm.shape == (net.G ** 2,) and abs(wm.sum() - 1) < 1e-5
+
+
+def test_P8d_window_recomputation_equals_sparsemax_over_the_whole_map():
+    """The scorer gradient computed on window crops only (weights) equals the
+    gradient of sparsemax over EVERY cell of the whole-image score map."""
+    _, net = small()
+    net.train()
+    x = image(4)
+    sel = net.select(x)
+    v = torch.randn(len(sel.A), dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    net.zero_grad(set_to_none=True)
+    (net.weights(x, sel) * v).sum().backward()
+    got = _grads(net)
+    net.zero_grad(set_to_none=True)
+    z = net.scores(net.padded(x), 0, net.G, 0, net.G)               # whole map, with gradient
+    a = sparsemax(z.flatten()).view(net.G, net.G)
+    A = torch.zeros(len(sel.A), dtype=a.dtype).index_add(
+        0, torch.as_tensor(sel.cell_win), a[sel.rc[:, 0], sel.rc[:, 1]])
+    assert abs(float(a.detach().sum()) - 1) < 1e-10                 # no weight outside the windows
+    (A * v).sum().backward()
+    ref = _grads(net)
+    for n in ('scorer.stem.weight', 'scorer.out.weight', 'scorer.out.bias', 'log_beta'):
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+def test_P9b_stopping_bound_is_sound_and_tight_against_an_adversary():
+    """When the rule says 'decided', no remaining evidence the model can
+    produce (tanh in [-1, 1]^D) changes the class; when it says 'not yet',
+    some such evidence does (or ties). Worst case against class c':
+    tanh = sign(W_c' - W_c), lowering the margin by rem * ||W_c - W_c'||_1."""
+    _, net = small()
+    g = torch.Generator().manual_seed(7)
+    n_dec = n_open = 0
+    for _ in range(400):
+        with torch.no_grad():
+            net.W.weight.copy_(torch.randn(net.W.weight.shape, generator=g, dtype=torch.float64))
+        Wm = net.W.weight.detach()
+        part = torch.randn(net.n_class, generator=g, dtype=torch.float64) * 8
+        rem = float(torch.rand(1, generator=g))
+        c = int(part.argmax())
+        flips = []
+        for c2 in range(net.n_class):
+            if c2 == c:
+                continue
+            t = torch.sign(Wm[c2] - Wm[c])
+            final = part + rem * (Wm @ t)
+            flips.append(final[c2] >= final[c])
+        if net._decided(part, rem):
+            n_dec += 1
+            assert not any(flips)
+        else:
+            n_open += 1
+            assert any(flips)
+    assert n_dec > 50 and n_open > 50

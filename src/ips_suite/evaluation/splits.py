@@ -42,6 +42,18 @@ def evaluate_split(net, ds, conf, split, criterion, save=True, tag=''):
     if out['attn'] is not None:
         a = out['attn'][:, :conf.M]
         met['attn_top1_share'] = float(np.mean(a.max(1) / np.maximum(a.sum(1), 1e-12)))
+    if out.get('support'):           # SupportNet: how much it chose to look at
+        sp = out['support']
+        lab = np.asarray(out['y_true'])
+        met['support'] = {k: float(np.mean([d[k] for d in sp]))
+                          for k in ('cells', 'regions', 'windows', 'needed', 'capped')}
+        met['support']['windows_max'] = int(max(d['windows'] for d in sp))
+        met['support']['windows_by_label'] = {
+            str(int(c)): float(np.mean([d['windows'] for d, y in zip(sp, lab) if y == c]))
+            for c in np.unique(lab)}
+        met['support']['needed_by_label'] = {
+            str(int(c)): float(np.mean([d['needed'] for d, y in zip(sp, lab) if y == c]))
+            for c in np.unique(lab)}
     maps = out['maps']
     if split == 'test' and maps is None and conf.model in ('selector', 'hierarchical', 'indexer'):
         t0 = time.perf_counter()

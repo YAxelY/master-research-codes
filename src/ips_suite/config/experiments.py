@@ -306,3 +306,17 @@ def make_v2_conf(run_name):
     if model == 'baseline':
         d['scales'] = [128]
     return Struct(**d)
+
+
+# ------------------------------------------------------------------ support
+# Design v3 of 2026-12-12 (topic: own-work/designs/2026-12-12_sparse-support).
+# The model chooses how many cells matter (sparsemax over all 8 px cells),
+# groups them into regions and encodes windows of 64 px at full resolution.
+# Same data, encoder (ResNet-18), loss, B, lr, epochs as ddr_ips66.
+# beta_init = 300: the untrained model then keeps about 15 windows, close to
+# the 10 patches of IPS (measured on random weights; see the design, §3).
+# max_windows = 64 is a time guard (logged when hit), not a budget: the
+# budget actually used is measured per image and reported.
+SUP = dict(cell=8, win_cells=8, scorer_width=32, scorer_depth=6, beta_init=300.0,
+           max_windows=64, enc_chunk=16, tile_cells=32, scales=[64])
+reg('ddr_sup64', DDR_BASE, 'support', 'support', 'sparse support, windows of 64', **SUP)

@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Probe 4 (design v3, 2026-12-12): costs of SupportNet, and whether its
+support finds planted lesions. No data set, one GPU.
+
+    python analysis/probe_support.py --out DIR [--part costs|synth|all] [--smoke]
+
+A. Costs, random images, random weights.
+   A1. Memory against the number of windows W at 896 px (W forced by the time
+       guard on a wide support): the training step should stop growing once
+       W exceeds one chunk (enc_chunk = 16).
+   A2. At 896, 1792, 3584 px, with beta calibrated so that each image keeps
+       about 16 windows (the support size is learned; random weights do not
+       tell it): training step peak (16 images, given one at a time from the
+       CPU), inference time and peak with every window and with the stopping
+       rule. IPS 66 and the full image measured in the same session.
+B. Synthetic check (design R1). Images of 512 px: smooth background and pixel
+   noise; class = number of planted spots (0 to 4, Gaussian, radius 3 to 5 px);
+   0 to 3 rings of the same size and contrast as distractors. SupportNet as
+   ddr_sup64 (cells of 8, windows of 64 px) trained 12 epochs on 2000 images,
+   tested on 500. Control: the same with the scorer frozen at its initial
+   weights (it still keeps a support, but never learns where).
+   Measured on the test images: accuracy, quadratic kappa; spot recall (share
+   of spots with a support cell on them), ring recall, support precision
+   (share of support cells on a spot); windows per image by class; windows
+   needed by the stopping rule.
+"""
+import argparse
+import copy
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from probe_common import np, torch, device, set_seed, timed, peak_mb                 # noqa: E402
+from ips_suite.config.experiments import make_conf                                   # noqa: E402
+from ips_suite.evaluation.metrics import IPSLoss                                     # noqa: E402
+from ips_suite.models.batching import _embed_from_store, _fill_store, _new_store     # noqa: E402
+from ips_suite.models.factory import build_model                                     # noqa: E402
+
+MB = 1e6
+CUDA = torch.cuda.is_available()
+
+
+def reset():
+    if CUDA:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+
+def maxmem():
+    if not CUDA:
+        return float('nan')
+    torch.cuda.synchronize()
+    return torch.cuda.max_memory_allocated() / MB
+
+
+def alloc():
+    return torch.cuda.memory_allocated() / MB if CUDA else float('nan')
+
+
+def sup_conf(S, **kw):
+    c = copy.deepcopy(make_conf('ddr_sup64', 42))
+    c.img_size = S
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def calibrate_beta(net, S, target=16, n_img=2):
+    """log beta such that random images keep about `target` windows."""
+    lo, hi = math.log(1.0), math.log(1e6)
+    imgs = [torch.randn(3, S, S) for _ in range(n_img)]
+    for _ in range(18):
+        mid = 0.5 * (lo + hi)
+        net.log_beta.data.fill_(mid)
+        w = np.mean([len(net.select(x).win_rc) for x in imgs])
+        if w > target:
+            lo = mid                    # larger beta: sharper scores, fewer cells
+        else:
+            hi = mid
+    net.log_beta.data.fill_(0.5 * (lo + hi))
+    return float(np.mean([len(net.select(x).win_rc) for x in imgs]))
+
+
+def sup_train_peak(net, opt, crit, S, n_img):
+    """One optimiser step on n_img images held on the CPU (the model moves
+    what it needs). Returns the peak (MB) above what was allocated before."""
+    imgs = torch.randn(n_img, 3, S, S)
+    lab = torch.zeros(n_img, dtype=torch.long, device=device)
+    reset()
+    base = alloc()
+    opt.zero_grad()
+    net.step(imgs, lab, crit, train=True)
+    opt.step()
+    return maxmem() - base
+
+
+# ===================================================================== A
+def part_costs(sizes, n_img, res):
+    crit = IPSLoss()
+    # A1: memory against W at 896
+    A1 = {}
+    for W in ((4, 16) if not CUDA else (4, 8, 16, 32, 64)):
+        net = build_model(sup_conf(896, max_windows=W, beta_init=1.0), device).train()
+        opt = torch.optim.AdamW(net.parameters(), lr=1e-6, weight_decay=0.1)
+        sup_train_peak(net, opt, crit, 896, 2)                       # AdamW states
+        A1[W] = {'peak_step_mb': sup_train_peak(net, opt, crit, 896, n_img),
+                 'windows_mean': net.pop_log().get('windows_mean')}
+        print('A1', W, A1[W], flush=True)
+        del net, opt
+    res['A1_memory_by_windows_896'] = A1
+
+    # A2: by image size
+    A2 = {}
+    for S in sizes:
+        row = {}
+        net = build_model(sup_conf(S, max_windows=None), device)
+        net.eval()
+        row['windows_calibrated'] = calibrate_beta(net, S)
+        row['beta'] = float(net.log_beta.exp())
+        net.train()
+        opt = torch.optim.AdamW(net.parameters(), lr=1e-6, weight_decay=0.1)
+        sup_train_peak(net, opt, crit, S, 2)
+        row['sup_train_peak_mb'] = sup_train_peak(net, opt, crit, S, n_img)
+        lg = net.pop_log()
+        row['sup_train_windows_mean'] = lg.get('windows_mean')
+        del opt
+        net.eval()
+        img = torch.randn(3, S, S, device=device)
+
+        def sup_full():
+            with torch.no_grad():
+                net.forward_one(img)
+        row['sup_ms'] = timed(sup_full, 2, 10)
+        row['sup_peak_mb'] = peak_mb(sup_full)
+        row['sup_fast_ms'] = timed(lambda: net.predict_fast(img), 2, 10)
+        row['sup_fast_windows'] = net.predict_fast(img)[1]
+        row['sup_select_ms'] = timed(lambda: net.select(img), 2, 10)
+        del net
+        if CUDA:
+            c = copy.deepcopy(make_conf('ddr_ips66', 42))
+            c.img_size = S
+            ips = build_model(c, device).eval()
+
+            def ips_infer():
+                with torch.no_grad():
+                    st = _new_store(1)
+                    _fill_store(ips, st, img, ips.ips(img), 0)
+                    ips.classify(_embed_from_store(ips, st, 1))
+            row['ips66_ms'] = timed(ips_infer, 2, 10)
+            row['ips66_peak_mb'] = peak_mb(ips_infer)
+            del ips
+            cb = copy.deepcopy(make_conf('ddr_base896', 42))
+            cb.img_size, cb.baseline_size = S, S
+            base = build_model(cb, device).eval()
+
+            def base_infer():
+                with torch.no_grad():
+                    base(img.unsqueeze(0))
+            row['full_image_ms'] = timed(base_infer, 2, 10)
+            row['full_image_peak_mb'] = peak_mb(base_infer)
+            del base
+        del img
+        reset()
+        A2[S] = row
+        print('A2', S, row, flush=True)
+    res['A2_by_image_size'] = A2
+
+
+# ===================================================================== B
+def synth_image(rng, S=512):
+    """(S, S) float image (one channel, see rgb), class, spots, rings."""
+    yy, xx = np.mgrid[0:S, 0:S].astype(np.float32)
+    low = rng.normal(0, 1, (8, 8)).astype(np.float32)
+    bg = np.kron(low, np.ones((S // 8, S // 8), np.float32))
+    k = np.ones(S // 8, np.float32) / (S // 8)                      # box blur: smooth background
+    bg = np.apply_along_axis(lambda r: np.convolve(r, k, 'same'), 0, bg)
+    bg = np.apply_along_axis(lambda r: np.convolve(r, k, 'same'), 1, bg)
+    img = 0.5 * bg + 0.3 * rng.normal(0, 1, (S, S)).astype(np.float32)
+    n_spot, n_ring = int(rng.integers(0, 5)), int(rng.integers(0, 4))
+    centres = []
+
+    def place():
+        for _ in range(100):
+            c = rng.integers(24, S - 24, 2)
+            if all(np.abs(c - d).max() > 40 for d in centres):
+                centres.append(c)
+                return c
+        c = rng.integers(24, S - 24, 2)
+        centres.append(c)
+        return c
+    spots, rings = [], []
+    for _ in range(n_spot):
+        cy, cx = place()
+        r = rng.uniform(3, 5)
+        img += 2.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * r * r))
+        spots.append((int(cy), int(cx), r))
+    for _ in range(n_ring):
+        cy, cx = place()
+        r = rng.uniform(3, 5)
+        d = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+        img += 2.0 * np.exp(-((d - r) ** 2) / 2.0)
+        rings.append((int(cy), int(cx), r))
+    return torch.from_numpy(img.astype(np.float32)), n_spot, spots, rings
+
+
+def rgb(x):
+    """(S, S) -> (3, S, S): the three channels differ only by a factor."""
+    return torch.stack([x, 0.8 * x, 0.6 * x])
+
+
+def qwk(y, p, n=5):
+    O = np.zeros((n, n))
+    for a, b in zip(y, p):
+        O[a, b] += 1
+    w = np.array([[(i - j) ** 2 for j in range(n)] for i in range(n)]) / (n - 1) ** 2
+    E = np.outer(O.sum(1), O.sum(0)) / max(O.sum(), 1)
+    return float(1 - (w * O).sum() / max((w * E).sum(), 1e-12))
+
+
+def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print):
+    set_seed(seed)
+    conf = sup_conf(512)
+    conf.pad_value = [0.0, 0.0, 0.0]
+    net = build_model(conf, device)
+    params = [p for n, p in net.named_parameters()
+              if not (freeze_scorer and (n.startswith('scorer') or n == 'log_beta'))]
+    opt = torch.optim.AdamW(params, lr=1e-4, weight_decay=0.1)
+    crit = IPSLoss()
+    B = 16
+    hist = []
+    for ep in range(epochs):
+        net.train()
+        perm = np.random.default_rng(seed + ep).permutation(len(data_tr))
+        tot, t0 = 0.0, time.perf_counter()
+        for s in range(0, len(perm), B):
+            idx = perm[s:s + B]
+            imgs = torch.stack([rgb(data_tr[i][0]) for i in idx])
+            lab = torch.tensor([data_tr[i][1] for i in idx], device=device)
+            opt.zero_grad()
+            _, loss = net.step(imgs, lab, crit, train=True)
+            if freeze_scorer:
+                net.scorer.zero_grad(set_to_none=True)
+                net.log_beta.grad = None
+            opt.step()
+            tot += float(loss) * len(idx)
+        lg = net.pop_log()
+        ev = eval_synth(net, data_te[:200])
+        hist.append({'epoch': ep + 1, 'loss': tot / len(perm), 's': time.perf_counter() - t0,
+                     'train_windows_mean': lg.get('windows_mean'), 'capped': lg.get('capped_images'),
+                     'beta': lg.get('beta'), **{f'val_{k}': v for k, v in ev.items()
+                                                 if not isinstance(v, dict)}})
+        log(f"  {'frozen' if freeze_scorer else 'learned'} ep {ep + 1}: {hist[-1]}")
+    return net, hist
+
+
+@torch.no_grad()
+def eval_synth(net, data):
+    net.eval()
+    crit = IPSLoss()
+    y, p, sr, rr, prec, wins, need = [], [], [], [], [], {}, {}
+    cs = net.cell
+    for s in range(0, len(data), 16):
+        chunk = data[s:s + 16]
+        imgs = torch.stack([rgb(d[0]) for d in chunk])
+        lab = torch.tensor([d[1] for d in chunk], device=device)
+        logits, _ = net.step(imgs, lab, crit, train=False)
+        for d, lg, rec in zip(chunk, logits, net.last):
+            y.append(d[1])
+            p.append(int(lg.argmax()))
+            cells = rec.sel.rc * cs + cs // 2                          # cell centres, px
+            near = lambda c, r: (np.abs(cells - np.array(c)).max(1) <= r + cs // 2)  # noqa: E731
+            on_spot = np.zeros(len(cells), bool)
+            for cy, cx, r in d[2]:
+                h = near((cy, cx), r)
+                sr.append(float(h.any()))
+                on_spot |= h
+            for cy, cx, r in d[3]:
+                rr.append(float(near((cy, cx), r).any()))
+            prec.append(float(on_spot.mean()) if len(cells) else 0.0)
+            wins.setdefault(d[1], []).append(len(rec.sel.win_rc))
+            need.setdefault(d[1], []).append(rec.needed)
+    y, p = np.array(y), np.array(p)
+    return {'accuracy': float((y == p).mean()), 'kappa': qwk(y, p),
+            'spot_recall': float(np.mean(sr)) if sr else float('nan'),
+            'ring_recall': float(np.mean(rr)) if rr else float('nan'),
+            'support_precision': float(np.mean(prec)),
+            'windows_by_class': {int(k): float(np.mean(v)) for k, v in sorted(wins.items())},
+            'needed_by_class': {int(k): float(np.mean(v)) for k, v in sorted(need.items())}}
+
+
+def part_synth(n_tr, n_te, epochs, res):
+    rng = np.random.default_rng(0)
+    t0 = time.perf_counter()
+    data = []
+    for _ in range(n_tr + n_te):
+        x, n, spots, rings = synth_image(rng)
+        data.append((x, n, spots, rings))
+    print(f"B: {len(data)} synthetic images in {time.perf_counter() - t0:.0f} s", flush=True)
+    tr, te = data[:n_tr], data[n_tr:]
+    # chance level of the support precision: share of the image within reach of a spot
+    res['B_spot_area_share'] = float(np.mean([
+        sum((2 * (r + 4) + 1) ** 2 for _, _, r in d[2]) / 512 ** 2 for d in te]))
+    B = {}
+    for frozen in (False, True):
+        net, hist = train_synth(frozen, tr, te, epochs)
+        ev = eval_synth(net, te)
+        B['frozen_scorer' if frozen else 'learned_scorer'] = {'test': ev, 'history': hist}
+        print('B', 'frozen' if frozen else 'learned', ev, flush=True)
+        del net
+        reset()
+    res['B_synthetic'] = B
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--part', default='all', choices=('costs', 'synth', 'all'))
+    ap.add_argument('--smoke', action='store_true', help="CPU test: tiny sizes")
+    a = ap.parse_args()
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if not CUDA and not a.smoke:
+        sys.exit("probe_support needs a GPU (or --smoke)")
+    set_seed(0)
+    res = {'gpu': torch.cuda.get_device_name(0) if CUDA else 'cpu', 'torch': torch.__version__,
+           'smoke': a.smoke}
+    if a.part in ('costs', 'all'):
+        part_costs((896,) if a.smoke else (896, 1792, 3584), 2 if a.smoke else 16, res)
+        (out / 'summary.json').write_text(json.dumps(res, indent=1))
+    if a.part in ('synth', 'all'):
+        if a.smoke:
+            part_synth(16, 16, 1, res)
+        else:
+            part_synth(2000, 500, 12, res)
+    (out / 'summary.json').write_text(json.dumps(res, indent=1))
+    print(json.dumps({k: v for k, v in res.items() if k != 'B_synthetic'}, indent=1))
+
+
+if __name__ == '__main__':
+    main()

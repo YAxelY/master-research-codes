@@ -200,6 +200,8 @@ def gradcam_one(net, conf, img, coords=None):
     """(S, S) Grad-CAM in [0, 1] for one image, and the class explained."""
     S = conf.img_size
     net.eval()
+    if hasattr(net, 'explain'):     # SupportNet: its own exact shares, not Grad-CAM
+        return net.explain(img.to(device))
     x = img if (conf.model not in IMAGE_MODELS and net.loading == 'lazy') else img.to(device)
     if conf.model not in IMAGE_MODELS:
         if coords is None:
@@ -314,4 +316,68 @@ def gradcam_study(net, ds, conf, split='test', size=112, tol=15, given=None):
               f"{100*r['energy_in_lesion']:.2f} % (x{r['energy_ratio']:.2f})  "
               f"pointing {100*r['pointing_game']:.0f} %  pixel AUROC {r['pixel_auroc']:.3f}")
     res['s_total'] = round(time.perf_counter() - t0, 1)
+    return res
+
+
+# ============================================================
+# SupportNet (design v3): do the cells the model chose ARE the lesions?
+# On annotated images, the support (cells with a sparsemax weight > 0, as
+# pixels) against each lesion mask: IoU, Dice, precision (share of the support
+# on the lesion), recall (share of the lesion in the support); and the number
+# of regions against the number of lesions (connected parts of the mask, 8-
+# neighbourhood, at cell resolution). Chance: the same support size placed
+# uniformly gives precision = lesion area share.
+# ============================================================
+@torch.no_grad()
+def support_study(net, ds, conf, split='test', max_images=None):
+    from ips_suite.models.support import components
+    les_index = _ddr_lesion_index(conf) if conf.dataset == 'ddr' else {}
+    net.eval()
+    cs, S = net.cell, conf.img_size
+    acc = defaultdict(lambda: defaultdict(float))
+    rows, n_img = [], 0
+    for i in range(len(ds)):
+        masks = _lesion_masks(ds, conf, i, les_index)
+        if not masks:
+            continue
+        sel = net.select(ds[i][0].to(device))
+        cells = np.zeros((net.G, net.G), bool)
+        cells[sel.rc[:, 0], sel.rc[:, 1]] = True
+        sup = np.kron(cells, np.ones((cs, cs), bool))[:S, :S]
+        row = {'img': ds.items[i][0].name, 'label': int(ds.items[i][1]),
+               'support_cells': int(cells.sum()), 'regions': sel.n_regions}
+        for t, m in masks.items():
+            inter, uni = float((sup & m).sum()), float((sup | m).sum())
+            prec = inter / max(float(sup.sum()), 1.0)
+            rec = inter / max(float(m.sum()), 1.0)
+            mc = m[:net.G * cs, :net.G * cs].reshape(net.G, cs, net.G, cs).any((1, 3))
+            n_les = components(mc)[1]
+            a = acc[t]
+            a['n_img'] += 1
+            a['iou'] += inter / max(uni, 1.0)
+            a['dice'] += 2 * inter / max(float(sup.sum() + m.sum()), 1.0)
+            a['precision'] += prec
+            a['recall'] += rec
+            a['chance_precision'] += float(m.mean())
+            a['lesions'] += n_les
+            a['regions'] += sel.n_regions
+            row[f'{t}_iou'] = inter / max(uni, 1.0)
+            row[f'{t}_precision'], row[f'{t}_recall'], row[f'{t}_lesions'] = prec, rec, n_les
+        rows.append(row)
+        n_img += 1
+        if max_images and n_img >= max_images:
+            break
+    res = {}
+    for t, a in acc.items():
+        n = max(a['n_img'], 1)
+        res[t] = {k: (a[k] / n if k != 'n_img' else int(a[k])) for k in
+                  ('n_img', 'iou', 'dice', 'precision', 'recall', 'chance_precision',
+                   'lesions', 'regions')}
+        r = res[t]
+        print(f"  support {split:4s} [{t:7s}] n={r['n_img']:4d}  IoU {r['iou']:.3f}  "
+              f"precision {r['precision']:.3f} (chance {r['chance_precision']:.3f})  "
+              f"recall {r['recall']:.3f}  regions {r['regions']:.1f} vs lesions {r['lesions']:.1f}")
+    if rows:
+        pd.DataFrame(rows).to_csv(
+            experiments.OUT_EXPE / f"{conf.run_name}_support_{split}.csv", index=False)
     return res

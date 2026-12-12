@@ -66,5 +66,18 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-support": {
+    "description": "design probe 4 (v3): SupportNet memory and time by image size and by windows; synthetic check of the support (planted spots, ring distractors)",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_support.py",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

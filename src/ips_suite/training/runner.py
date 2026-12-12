@@ -70,6 +70,10 @@ def post_training(net, conf, criterion, ds_val, ds_test, tag=''):
     if conf.model != 'baseline':          # selectors and MIL (its top-M by attention)
         jobs += [('lesions_test', lambda: lesion_study(net, ds_test, conf, device, split='test', given=g_test)),
                  ('lesions_val', lambda: lesion_study(net, ds_val, conf, device, split='val', given=g_val))]
+    if conf.model == 'support':
+        from ips_suite.evaluation.localisation import support_study
+        jobs += [('support_test', lambda: support_study(net, ds_test, conf, 'test')),
+                 ('support_val', lambda: support_study(net, ds_val, conf, 'val'))]
     jobs.append(('gradcam_test', lambda: gradcam_study(net, ds_test, conf, split='test', given=g_test)))
     if jobs:
         for nm, fn in jobs:
@@ -168,8 +172,8 @@ def run(name, seed, n_epoch=None):
                         'train': tr_m, 'val': va_m,
                         'prof': {**tr['prof'].summary('train_'),
                                  **va['prof'].summary('val_')}})
-        if hasattr(net, 'pop_log'):            # IndexerNet: distillation of the indexer
-            history[-1]['indexer'] = net.pop_log()
+        if hasattr(net, 'pop_log'):            # IndexerNet: distillation; SupportNet: support sizes
+            history[-1][getattr(net, 'log_key', 'indexer')] = net.pop_log()
 
         score, shown = va_m.get(key, va_m['accuracy']), key
         if isinstance(score, float) and math.isnan(score):

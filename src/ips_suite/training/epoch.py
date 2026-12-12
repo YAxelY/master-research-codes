@@ -9,7 +9,7 @@ from ips_suite.training.profiler import Profiler
 from ips_suite.training.schedule import adjust_learning_rate
 
 
-IMAGE_MODELS = ('baseline', 'mil')    # take whole images, one optimiser step per batch
+IMAGE_MODELS = ('baseline', 'mil', 'support')    # take whole images, one optimiser step per batch
 
 
 def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
@@ -23,11 +23,12 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
 
     tot_loss, n_seen = 0.0, 0
     y_true, y_pred, y_prob, ids, coords_out = [], [], [], [], []
-    attn_out, zones_out, maps_out = [], [], []
+    attn_out, zones_out, maps_out, support_out = [], [], [], []
     n_step_epoch = max(1, len(loader))
     it = epoch * n_step_epoch
     lazy = (not is_baseline) and net.loading == 'lazy'
     is_mil = bool(getattr(net, 'is_mil', False))
+    has_step = hasattr(net, 'step')
     is_cascade = hasattr(net, 'cascade')
     dev_aug = bool(getattr(loader.dataset, 'aug_on_device', False))
 
@@ -49,12 +50,17 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
                     adjust_learning_rate(conf.n_epoch_warmup, conf.n_epoch,
                                          conf.lr, optimizer, n_step_epoch, it)
                     optimizer.zero_grad()
-                with (torch.enable_grad() if train else torch.no_grad()):
-                    logits = net(imgs)
-                    loss = criterion(logits, labels)
+                if has_step:            # SupportNet: its own exact two-pass backward
+                    logits, loss = net.step(imgs, labels, criterion, train)
                     if train:
-                        loss.backward()
                         optimizer.step()
+                else:
+                    with (torch.enable_grad() if train else torch.no_grad()):
+                        logits = net(imgs)
+                        loss = criterion(logits, labels)
+                        if train:
+                            loss.backward()
+                            optimizer.step()
                 bs = labels.shape[0]
                 tot_loss += loss.item() * bs
                 n_seen += bs
@@ -63,6 +69,16 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
                 y_pred += prob.argmax(-1).tolist()
                 y_prob += prob.cpu().numpy().tolist()
                 ids += idx.tolist()
+                if collect and has_step:
+                    for rec in net.last:
+                        coords_out.append(net.coords_row(rec))
+                        attn_out.append(net.weight_row(rec))
+                        maps_out.append(net.weight_map(rec))
+                        support_out.append({'cells': int(len(rec.sel.rc)),
+                                            'regions': rec.sel.n_regions,
+                                            'windows': int(len(rec.sel.win_rc)),
+                                            'needed': int(rec.needed),
+                                            'capped': bool(rec.sel.capped)})
                 if collect and is_mil:
                     top = net.last_attn.topk(min(net.M, net.last_attn.shape[1]), dim=1)
                     for b in range(bs):
@@ -73,7 +89,8 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
             t_mark = time.perf_counter()
         return dict(loss=tot_loss / max(n_seen, 1), y_true=y_true, y_pred=y_pred,
                     y_prob=y_prob, ids=ids, coords=stack(coords_out),
-                    attn=stack(attn_out), zones=None, maps=stack(maps_out), prof=prof)
+                    attn=stack(attn_out), zones=None, maps=stack(maps_out),
+                    support=support_out or None, prof=prof)
 
     store = _new_store(len(net.spec.sizes))
     labels_buf, n_prep = [], 0

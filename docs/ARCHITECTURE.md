@@ -139,6 +139,36 @@ one part at a time (group `indexer`). Tests: `tests/test_indexer_model.py`.
 Not yet: indexer in tiles, indexer gradient on windows, augmentation of
 patches only.
 
+### Sparse support (`models/support.py`, design v3 of 2026-12-12)
+
+Not an IPS variant: no candidate list, no M. A small **scorer** (patchify
+convolution 8 x 8 stride 8, then 6 valid 3 x 3 convolutions, no normalisation,
+receptive field 104 px) gives one score per 8 px cell; computed tile by tile,
+it gives the same numbers as on the whole image. **Sparsemax** over all cells
+gives weights a_p = max(z_p - tau, 0) that sum to 1; the cells with a_p > 0
+are the **support**, and their number is set by the scores. Connected parts of
+the support are the **regions**; each region is cut into **windows** of 8 x 8
+cells (64 px), centred on it; a window's weight A_w is the sum of its cells'
+a_p. Each window goes through the same ResNet-18 at full resolution, and
+logits = b + sum_w A_w W tanh(U LN(e_w)): each window's, region's and cell's
+share is exact (`explain` gives the cell map, used in place of Grad-CAM).
+Since |f_w,c - f_w,c'| <= ||W_c - W_c'||_1, `predict_fast` stops encoding
+windows once the remaining weight cannot change the class.
+
+Training is `SupportNet.step`, called by `run_epoch` in place of the usual
+forward and backward: pass 1 computes every logit without gradient; pass 2
+recomputes windows chunk by chunk (`enc_chunk`) and back-propagates
+dL/dlogits from pass 1, which gives the gradient of the whole graph with one
+chunk in memory. The scorer is trained by the loss through sparsemax (scores
+recomputed on the windows' crops only). Exactness requires the encoder's
+BatchNorm to use running statistics and no dropout. `max_windows` caps the
+windows per image as a time guard (sparsemax restricted to the kept windows;
+logged). Run: `ddr_sup64` (group `support`). Evaluation adds
+`support_study` (IoU, Dice, precision, recall of the support against lesion
+masks; regions against lesions) and per-split support statistics (cells,
+regions, windows, windows needed by the stopping rule, by grade). Tests:
+`tests/test_support_model.py`.
+
 ### Reference models
 
 | Model                      | What it does                                                | Why it is here                                   |

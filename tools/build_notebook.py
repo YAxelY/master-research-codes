@@ -22,12 +22,13 @@ NOTEBOOK = REPO / 'ips-suite-v3.ipynb'
 ANALYSIS_NOTEBOOK = REPO / 'ips-suite-v3-analysis.ipynb'
 ANALYSIS_FILES = ['aggregate-ips-suite-v3.py', 'analysis/registry.json', 'analysis/run_analysis.py',
                   'analysis/probe_lib.py', 'analysis/probe_common.py', 'analysis/probe_costs.py',
-                  'analysis/probe_positions.py', 'analysis/probe_indexer.py']
+                  'analysis/probe_positions.py', 'analysis/probe_indexer.py',
+                  'analysis/probe_support.py']
 MODULE_ORDER = [
     '__init__',
     'config/__init__', 'config/environment', 'config/experiments',
     'data/__init__', 'data/tiling', 'data/datasets',
-    'models/__init__', 'models/encoder', 'models/attention', 'models/selector', 'models/indexer',
+    'models/__init__', 'models/encoder', 'models/attention', 'models/selector', 'models/indexer', 'models/support',
     'models/cascade', 'models/reference', 'models/batching', 'models/factory',
     'training/__init__', 'training/schedule', 'training/profiler', 'training/epoch',
     'training/hub', 'training/runner',
