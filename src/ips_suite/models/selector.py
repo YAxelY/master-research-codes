@@ -44,11 +44,23 @@ class SelectorNet(nn.Module):
             pretrained=conf.pretrained,
             n_res_blocks=conf.n_res_blocks)
 
-        self.projector = nn.Sequential(
-            nn.LayerNorm(self.encoder.out_dim, eps=1e-5, elementwise_affine=False),
-            nn.Linear(self.encoder.out_dim, conf.D),
-            nn.BatchNorm1d(conf.D),
-            nn.ReLU())
+        # 'mlp': LayerNorm, linear, BatchNorm, ReLU (this suite's default for all
+        # patch models). 'none': the ResNet features go straight to the
+        # aggregator, as the original IPS code does for images
+        # (architecture/ips_net.py: the projector is only for non-image inputs).
+        self.projector_kind = conf.get('projector', 'mlp')
+        if self.projector_kind == 'none':
+            if self.encoder.out_dim != conf.D:
+                raise ValueError("projector='none' needs D = encoder output (512)")
+            self.projector = nn.Identity()
+        elif self.projector_kind == 'mlp':
+            self.projector = nn.Sequential(
+                nn.LayerNorm(self.encoder.out_dim, eps=1e-5, elementwise_affine=False),
+                nn.Linear(self.encoder.out_dim, conf.D),
+                nn.BatchNorm1d(conf.D),
+                nn.ReLU())
+        else:
+            raise ValueError(f"projector: {self.projector_kind}")
 
         self.use_scale_emb = (len(self.scales) > 1
                               and bool(conf.get('use_scale_emb', True)))

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Probe 4 (design v3, 2026-12-12): costs of SupportNet, and whether its
+"""Probe 4 (design v3, 2026-12-12; part C, fair costs, 2026-12-14): costs of SupportNet, and whether its
 support finds planted lesions. No data set, one GPU.
 
-    python analysis/probe_support.py --out DIR [--part costs|synth|all] [--smoke]
+    python analysis/probe_support.py --out DIR [--part costs|synth|fair|all] [--smoke]
+
+C. Fair costs (added 2026-12-14 after an audit: part A measured SupportNet's
+   training peak above its weights and optimiser state, while probe_costs
+   counted them for IPS). See part_fair.
 
 A. Costs, random images, random weights.
    A1. Memory against the number of windows W at 896 px (W forced by the time
@@ -174,6 +178,78 @@ def part_costs(sizes, n_img, res):
         A2[S] = row
         print('A2', S, row, flush=True)
     res['A2_by_image_size'] = A2
+
+
+# ===================================================================== C
+def ips_step_accum(net, opt, crit, S, n_img):
+    """One optimiser step of IPS over n_img images, each kept on the CPU (lazy
+    loading) and back-propagated alone (gradient accumulation): the same
+    image feeding as SupportNet.step, a generic trick applied to IPS too."""
+    lab = torch.zeros(1, dtype=torch.long, device=device)
+    opt.zero_grad()
+    for _ in range(n_img):
+        img = torch.randn(3, S, S)
+        st = _new_store(1)
+        _fill_store(net, st, img, net.ips(img), 0)
+        (crit(net.classify(_embed_from_store(net, st, 1)), lab) / n_img).backward()
+    opt.step()
+
+
+def part_fair(sizes, n_img, res):
+    """Same accounting for every model: peak of ALL allocated GPU memory
+    (weights, gradients, AdamW state, activations, images) from an empty GPU;
+    same feeding: images on the CPU, one at a time for IPS, a CPU batch for
+    SupportNet (which copies crops only). Inference: one image on the CPU,
+    IPS with its training group size I = 128 and with every candidate in one
+    group (I = N, its fastest exact setting)."""
+    crit = IPSLoss()
+    out = {}
+    for S in sizes:
+        row = {}
+        for name in ('ips66_orig', 'ips66_suite', 'sup64'):
+            reset()
+            base0 = alloc()
+            if name.startswith('ips'):
+                c = copy.deepcopy(make_conf('ddr_ips66_orig' if name == 'ips66_orig' else 'ddr_ips66', 42))
+                c.img_size, c.loading = S, 'lazy'
+                net = build_model(c, device).train()
+                opt = torch.optim.AdamW(net.parameters(), lr=1e-6, weight_decay=0.1)
+                step = lambda: ips_step_accum(net, opt, crit, S, n_img)          # noqa: E731
+            else:
+                net = build_model(sup_conf(S, max_windows=None), device).eval()
+                row['sup64_windows_calibrated'] = calibrate_beta(net, S)
+                net.train()
+                opt = torch.optim.AdamW(net.parameters(), lr=1e-6, weight_decay=0.1)
+                lab = torch.zeros(n_img, dtype=torch.long, device=device)
+                step = lambda: (opt.zero_grad(), net.step(torch.randn(n_img, 3, S, S), lab, crit, True),  # noqa: E731
+                                opt.step())
+            step()                                          # creates the AdamW state
+            row[f'{name}_static_mb'] = alloc() - base0      # weights, gradients, AdamW
+            reset()
+            step()
+            row[f'{name}_train_peak_mb'] = maxmem() - base0
+            row[f'{name}_train_step_ms'] = timed(step, 0, 2) / n_img
+            net.eval()
+            img = torch.randn(3, S, S)
+            if name.startswith('ips'):
+                def infer():
+                    with torch.no_grad():
+                        st = _new_store(1)
+                        _fill_store(net, st, img, net.ips(img), 0)
+                        net.classify(_embed_from_store(net, st, 1))
+                for I in (128, int(net.spec.N)):
+                    net.I = I
+                    row[f'{name}_infer_ms_I{"N" if I == net.spec.N else I}'] = timed(infer, 2, 10)
+                    row[f'{name}_infer_peak_mb_I{"N" if I == net.spec.N else I}'] = peak_mb(infer) - base0
+            else:
+                row['sup64_infer_ms'] = timed(lambda: net.forward_one(img), 2, 10)
+                row['sup64_infer_peak_mb'] = peak_mb(lambda: net.forward_one(img)) - base0
+                row['sup64_fast_ms'] = timed(lambda: net.predict_fast(img), 2, 10)
+            del net, opt
+            reset()
+        out[S] = row
+        print('C', S, row, flush=True)
+    res['C_fair_costs'] = out
 
 
 # ===================================================================== B
@@ -358,7 +434,7 @@ def part_synth(n_tr, n_te, epochs, res):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
-    ap.add_argument('--part', default='all', choices=('costs', 'synth', 'all'))
+    ap.add_argument('--part', default='all', choices=('costs', 'synth', 'fair', 'all'))
     ap.add_argument('--costs-sizes', default='896,1792,3584')
     ap.add_argument('--smoke', action='store_true', help="CPU test: tiny sizes")
     a = ap.parse_args()
@@ -372,6 +448,10 @@ def main():
     if a.part in ('costs', 'all'):
         part_costs((896,) if a.smoke else tuple(int(v) for v in a.costs_sizes.split(',')),
                    2 if a.smoke else 16, res)
+        (out / 'summary.json').write_text(json.dumps(res, indent=1))
+    if a.part in ('fair',):
+        part_fair((896,) if a.smoke else tuple(int(v) for v in a.costs_sizes.split(',')),
+                  2 if a.smoke else 16, res)
         (out / 'summary.json').write_text(json.dumps(res, indent=1))
     if a.part in ('synth', 'all'):
         if a.smoke:

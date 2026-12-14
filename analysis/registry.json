@@ -79,5 +79,20 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-fair-costs": {
+    "description": "fair costs: IPS 66 as the original (no projector), IPS 66 of the suite and SupportNet, same memory accounting and image feeding, 896/1792/3584 px",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_support.py",
+      "--part",
+      "fair",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

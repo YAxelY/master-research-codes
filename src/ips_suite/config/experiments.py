@@ -209,6 +209,11 @@ reg('rsna_h300_150_tc', RSNA_BASE, 'hierarchical', 'focus_abl,ablation', 'coarse
 #   -> ddr_idx66      : the positions (free, local maxima of the indexer)
 IDX = dict(aggregator='gated', indexer_widths=(16, 32, 64), nms_cells=5,
            n_explore=16, idx_warmup_epochs=2, idx_lr=1e-3)
+# IPS exactly as the original code for images: no projector between the
+# ResNet-18 and the transformer (audit of 2026-12-14; every other patch model
+# of this suite has the projector)
+reg('ddr_ips66_orig', DDR_BASE, 'selector', 'indexer', 'IPS 66 as the original code (no projector)',
+    scales=[66], projector='none')
 reg('ddr_ips66_gated', DDR_BASE, 'selector', 'indexer', 'IPS 66, gated attention', scales=[66],
     aggregator='gated')
 reg('ddr_idx66_grid', DDR_BASE, 'indexer', 'indexer', 'indexer, grid positions', scales=[66],
