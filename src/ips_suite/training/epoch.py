@@ -78,7 +78,8 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
                                             'regions': rec.sel.n_regions,
                                             'windows': int(len(rec.sel.win_rc)),
                                             'needed': int(rec.needed),
-                                            'capped': bool(rec.sel.capped)})
+                                            'capped': bool(rec.sel.capped),
+                                            'null': float(rec.sel.a_null)})
                 if collect and is_mil:
                     top = net.last_attn.topk(min(net.M, net.last_attn.shape[1]), dim=1)
                     for b in range(bs):

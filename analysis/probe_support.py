@@ -13,7 +13,13 @@ A. Costs, random images, random weights.
        tell it): training step peak (16 images, given one at a time from the
        CPU), inference time and peak with every window and with the stopping
        rule. IPS 66 and the full image measured in the same session.
-B. Synthetic check (design R1). Images of 512 px: smooth background and pixel
+B. Synthetic check (design R1). Version 2 (2026-12-14): the model with and
+   without the null entry (the frozen-scorer control was run in version 1);
+   added measures: spot inside a window, distance from each spot to the
+   support, accuracy with every window's evidence replaced by the mean
+   (content-blind: what the weights alone carry), and the class from the
+   number of windows alone.
+   Version 1 text: Images of 512 px: smooth background and pixel
    noise; class = number of planted spots (0 to 4, Gaussian, radius 3 to 5 px);
    0 to 3 rings of the same size and contrast as distractors. SupportNet as
    ddr_sup64 (cells of 8, windows of 64 px) trained 12 epochs on 2000 images,
@@ -221,9 +227,9 @@ def qwk(y, p, n=5):
     return float(1 - (w * O).sum() / max((w * E).sum(), 1e-12))
 
 
-def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print):
+def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null_cell=False):
     set_seed(seed)
-    conf = sup_conf(512)
+    conf = sup_conf(512, null_cell=null_cell)
     conf.pad_value = [0.0, 0.0, 0.0]
     net = build_model(conf, device)
     params = [p for n, p in net.named_parameters()
@@ -251,9 +257,10 @@ def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print):
         ev = eval_synth(net, data_te[:200])
         hist.append({'epoch': ep + 1, 'loss': tot / len(perm), 's': time.perf_counter() - t0,
                      'train_windows_mean': lg.get('windows_mean'), 'capped': lg.get('capped_images'),
-                     'beta': lg.get('beta'), **{f'val_{k}': v for k, v in ev.items()
+                     'beta': lg.get('beta'), 'null_weight_mean': lg.get('null_weight_mean'),
+                     'no_window_images': lg.get('no_window_images'), **{f'val_{k}': v for k, v in ev.items()
                                                  if not isinstance(v, dict)}})
-        log(f"  {'frozen' if freeze_scorer else 'learned'} ep {ep + 1}: {hist[-1]}")
+        log(f"  {'frozen' if freeze_scorer else 'learned'}{' null' if null_cell else ''} ep {ep + 1}: {hist[-1]}")
     return net, hist
 
 
@@ -262,7 +269,8 @@ def eval_synth(net, data):
     net.eval()
     crit = IPSLoss()
     y, p, sr, rr, prec, wins, need = [], [], [], [], [], {}, {}
-    cs = net.cell
+    swin, dist, nulls, blind_rows, counts = [], [], {}, [], []
+    cs, P = net.cell, net.p
     for s in range(0, len(data), 16):
         chunk = data[s:s + 16]
         imgs = torch.stack([rgb(d[0]) for d in chunk])
@@ -280,11 +288,43 @@ def eval_synth(net, data):
                 on_spot |= h
             for cy, cx, r in d[3]:
                 rr.append(float(near((cy, cx), r).any()))
+            wpx = rec.sel.win_rc * cs                                     # window top-left, px
+            for cy, cx, r in d[2]:
+                # the spot centre lies inside some window; distance to the support
+                swin.append(float(bool(((wpx[:, 0] <= cy) & (cy < wpx[:, 0] + P)
+                                        & (wpx[:, 1] <= cx) & (cx < wpx[:, 1] + P)).any())))
+                dist.append(float(np.abs(cells - np.array((cy, cx))).max(1).min())
+                            if len(cells) else float('nan'))
+            nulls.setdefault(d[1], []).append(rec.sel.a_null)
+            counts.append(len(rec.sel.win_rc))
+            blind_rows.append((rec, d[1]))
             prec.append(float(on_spot.mean()) if len(cells) else 0.0)
             wins.setdefault(d[1], []).append(len(rec.sel.win_rc))
             need.setdefault(d[1], []).append(rec.needed)
     y, p = np.array(y), np.array(p)
+    # content-blind: every window's evidence replaced by the mean window
+    # evidence over the set; what is left of the logits comes from the weights
+    allc = [rec.contrib for rec, _ in blind_rows if len(rec.sel.A)]
+    fbar = (torch.cat([c / torch.as_tensor(rec.sel.A, dtype=c.dtype).unsqueeze(1)
+                       for (rec, _), c in zip([b for b in blind_rows if len(b[0].sel.A)], allc)]).mean(0)
+            if allc else torch.zeros(net.n_class))
+    pb = []
+    for rec, _ in blind_rows:
+        lg = net.b.detach().cpu() + (1 - rec.sel.a_null) * fbar.to(net.b.dtype) + rec.null_contrib.to(net.b.dtype)
+        pb.append(int(lg.argmax()))
+    pb = np.array(pb)
+    # the class from the number of windows alone: nearest class mean, fitted
+    # on one half of the set, scored on the other
+    cnt = np.array(counts, float)
+    h = len(cnt) // 2
+    means = {c: cnt[:h][y[:h] == c].mean() for c in np.unique(y[:h])}
+    pc = np.array([min(means, key=lambda c: abs(means[c] - v)) for v in cnt[h:]])
     return {'accuracy': float((y == p).mean()), 'kappa': qwk(y, p),
+            'content_blind_accuracy': float((y == pb).mean()), 'content_blind_kappa': qwk(y, pb),
+            'count_only_accuracy': float((y[h:] == pc).mean()),
+            'spot_in_window': float(np.mean(swin)) if swin else float('nan'),
+            'spot_support_distance_px_median': float(np.nanmedian(dist)) if dist else float('nan'),
+            'null_by_class': {int(k): float(np.mean(v)) for k, v in sorted(nulls.items())},
             'spot_recall': float(np.mean(sr)) if sr else float('nan'),
             'ring_recall': float(np.mean(rr)) if rr else float('nan'),
             'support_precision': float(np.mean(prec)),
@@ -305,11 +345,11 @@ def part_synth(n_tr, n_te, epochs, res):
     res['B_spot_area_share'] = float(np.mean([
         sum((2 * (r + 4) + 1) ** 2 for _, _, r in d[2]) / 512 ** 2 for d in te]))
     B = {}
-    for frozen in (False, True):
-        net, hist = train_synth(frozen, tr, te, epochs)
+    for name, null in (('learned_scorer', False), ('learned_scorer_null', True)):
+        net, hist = train_synth(False, tr, te, epochs, null_cell=null)
         ev = eval_synth(net, te)
-        B['frozen_scorer' if frozen else 'learned_scorer'] = {'test': ev, 'history': hist}
-        print('B', 'frozen' if frozen else 'learned', ev, flush=True)
+        B[name] = {'test': ev, 'history': hist}
+        print('B', name, ev, flush=True)
         del net
         reset()
     res['B_synthetic'] = B
@@ -319,6 +359,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
     ap.add_argument('--part', default='all', choices=('costs', 'synth', 'all'))
+    ap.add_argument('--costs-sizes', default='896,1792,3584')
     ap.add_argument('--smoke', action='store_true', help="CPU test: tiny sizes")
     a = ap.parse_args()
     out = Path(a.out)
@@ -329,7 +370,8 @@ def main():
     res = {'gpu': torch.cuda.get_device_name(0) if CUDA else 'cpu', 'torch': torch.__version__,
            'smoke': a.smoke}
     if a.part in ('costs', 'all'):
-        part_costs((896,) if a.smoke else (896, 1792, 3584), 2 if a.smoke else 16, res)
+        part_costs((896,) if a.smoke else tuple(int(v) for v in a.costs_sizes.split(',')),
+                   2 if a.smoke else 16, res)
         (out / 'summary.json').write_text(json.dumps(res, indent=1))
     if a.part in ('synth', 'all'):
         if a.smoke:

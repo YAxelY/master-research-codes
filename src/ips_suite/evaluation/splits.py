@@ -46,7 +46,8 @@ def evaluate_split(net, ds, conf, split, criterion, save=True, tag=''):
         sp = out['support']
         lab = np.asarray(out['y_true'])
         met['support'] = {k: float(np.mean([d[k] for d in sp]))
-                          for k in ('cells', 'regions', 'windows', 'needed', 'capped')}
+                          for k in ('cells', 'regions', 'windows', 'needed', 'capped', 'null')}
+        met['support']['no_window_share'] = float(np.mean([d['windows'] == 0 for d in sp]))
         met['support']['windows_max'] = int(max(d['windows'] for d in sp))
         met['support']['windows_by_label'] = {
             str(int(c)): float(np.mean([d['windows'] for d, y in zip(sp, lab) if y == c]))

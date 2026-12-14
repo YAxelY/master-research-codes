@@ -155,7 +155,7 @@ def test_P6_weights_recomputed_on_windows_equal_selection():
     x = image(1)
     sel = net.select(x)
     z = net.score_grid(x)
-    A = net.weights(x, sel)
+    A, _ = net.weights(x, sel)
     assert torch.allclose(A, torch.as_tensor(sel.A), atol=1e-10)
     assert abs(float(A.detach().sum()) - 1) < 1e-10 and bool((A > 0).all())
     a = z[sel.rc[:, 0], sel.rc[:, 1]] - sel.tau
@@ -277,7 +277,7 @@ def test_P10_cap_keeps_a_valid_sparsemax():
     sel = net.select(image(3))
     assert sel.capped and len(sel.win_rc) == 3
     assert abs(sel.A.sum() - 1) < 1e-10 and (sel.a > 0).all()
-    A = net.weights(image(3), sel)
+    A, _ = net.weights(image(3), sel)
     assert torch.allclose(A, torch.as_tensor(sel.A), atol=1e-10)
     assert net.pop_log()['capped_images'] == 1
 
@@ -312,10 +312,10 @@ def test_P8d_window_recomputation_equals_sparsemax_over_the_whole_map():
     sel = net.select(x)
     v = torch.randn(len(sel.A), dtype=torch.float64, generator=torch.Generator().manual_seed(0))
     net.zero_grad(set_to_none=True)
-    (net.weights(x, sel) * v).sum().backward()
+    (net.weights(x, sel)[0] * v).sum().backward()
     got = _grads(net)
     net.zero_grad(set_to_none=True)
-    z = net.scores(net.padded(x), 0, net.G, 0, net.G)               # whole map, with gradient
+    z = net.scores(x, 0, net.G, 0, net.G)                            # whole map, with gradient
     a = sparsemax(z.flatten()).view(net.G, net.G)
     A = torch.zeros(len(sel.A), dtype=a.dtype).index_add(
         0, torch.as_tensor(sel.cell_win), a[sel.rc[:, 0], sel.rc[:, 1]])
@@ -355,3 +355,144 @@ def test_P9b_stopping_bound_is_sound_and_tight_against_an_adversary():
             n_open += 1
             assert any(flips)
     assert n_dec > 50 and n_open > 50
+
+
+
+# ------------------------------------------- amendment 2026-12-14: crops, null
+def test_P13_crop_equals_slicing_a_padded_image():
+    _, net = small()
+    x = image(5)
+    C, H, W = x.shape
+    big = net.pad_val.double().view(C, 1, 1).expand(C, H + 200, W + 200).clone()
+    big[:, 100:100 + H, 100:100 + W] = x
+    for y0, x0, h, w in ((-30, -7, 50, 61), (100, 90, 60, 60), (0, 0, H, W), (-100, 120, 40, 40)):
+        ref = big[:, y0 + 100:y0 + 100 + h, x0 + 100:x0 + 100 + w]
+        assert torch.equal(net.crop(x, y0, x0, h, w), ref)
+
+
+def _null_net(seed=0, **kw):
+    conf, net = small(seed=seed, null_cell=True, **kw)
+    net.train()
+    for i in range(16):                                   # data-dependent start of nu
+        net.select(image(seed + 50 + i))
+    return conf, net
+
+
+def test_P14_null_starts_inside_the_support():
+    _, net = _null_net()
+    assert bool(net.nu_ready)
+    assert len(net._nu_init) == 16
+    sels = [net.select(image(i)) for i in range(50, 66)]
+    assert sum(0 < s.a_null < 1 for s in sels) >= 4         # inside, but not everything
+    sel = next(s for s in sels if 0 < s.a_null < 1)
+    assert abs(sel.A.sum() + sel.a_null - 1) < 1e-9
+
+
+def test_P15_null_alone_encodes_nothing_and_still_trains():
+    conf, net = _null_net()
+    with torch.no_grad():
+        net.nu.fill_(1e6)                                 # nothing can compete
+    x = image(1)
+    sel = net.select(x)
+    assert len(sel.win_rc) == 0 and abs(sel.a_null - 1) < 1e-12
+    calls = []
+    h = net.encoder.register_forward_hook(lambda m, i, o: calls.append(1))
+    net.zero_grad(set_to_none=True)
+    lg, _ = net.step(torch.stack([x, x]), torch.tensor([0, 1]), IPSLoss(conf.eps), True)
+    h.remove()
+    assert not calls                                      # the encoder never ran
+    assert torch.allclose(lg[0], (net.b + net.f_null()).detach(), atol=1e-12)
+    assert float(net.u_null.grad.abs().sum()) > 0         # the null evidence learns
+    assert net.needed_windows(torch.zeros(0), torch.zeros(0, 5), net._null_part(sel, torch.float64), 1.0) == 0
+    assert net.predict_fast(x) == (int(lg[0].argmax()), 0)
+
+
+@pytest.mark.parametrize('chunk', [1, 64])
+def test_P16_gradient_with_null_equals_whole_graph(chunk):
+    conf, net = _null_net(enc_chunk=chunk)
+    with torch.no_grad():               # u_null starts at 0 (f_null = 0, so nu gets no
+        net.u_null.normal_()            # gradient before the first step); move it here
+    crit = IPSLoss(conf.eps)
+    # images whose support holds both the null entry and windows
+    pool = [image(i) for i in range(40)]
+    both = [x for x in pool if 0 < net.select(x).a_null < 1][:3]
+    assert len(both) == 3
+    imgs = torch.stack(both)
+    lab = torch.tensor([0, 2, 4])
+    sels = [net.select(x) for x in imgs]
+    net.zero_grad(set_to_none=True)
+    logits = torch.stack([net.forward_one(x, s) for x, s in zip(imgs, sels)])
+    crit(logits, lab).backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    lg2, _ = net.step(imgs, lab, crit, train=True)
+    got = _grads(net)
+    assert torch.allclose(lg2, logits.detach(), atol=1e-12)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    assert float(ref['nu'].abs()) > 0 and float(ref['u_null'].abs().sum()) > 0
+
+
+def test_P17_null_weights_match_sparsemax_over_cells_and_null():
+    _, net = _null_net()
+    x = image(6)
+    sel = net.select(x)
+    z = net.score_grid(x).flatten()
+    full = sparsemax(torch.cat([z, net.nu.detach().view(1)]))
+    assert abs(float(full[-1]) - sel.a_null) < 1e-10
+    A, a_null = net.weights(x, sel)
+    assert abs(float(a_null) - sel.a_null) < 1e-10
+    assert torch.allclose(A.detach(), torch.as_tensor(sel.A), atol=1e-10)
+    # stopping with the null entry never changes the prediction
+    net.eval()
+    with torch.no_grad():
+        lg = net.forward_one(x, sel)
+    assert net.predict_fast(x)[0] == int(lg.argmax())
+
+
+def test_P17b_null_gradient_equals_sparsemax_over_the_whole_map():
+    """As P8d, with the null entry: gradients of (A, a_null) from window crops
+    equal those of sparsemax over every cell and nu."""
+    _, net = _null_net()
+    x = next(x for x in (image(i) for i in range(40)) if 0 < net.select(x).a_null < 1)
+    sel = net.select(x)
+    v = torch.randn(len(sel.A) + 1, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+    net.zero_grad(set_to_none=True)
+    A, an = net.weights(x, sel)
+    ((A * v[:-1]).sum() + an * v[-1]).backward()
+    got = _grads(net)
+    net.zero_grad(set_to_none=True)
+    z = net.scores(x, 0, net.G, 0, net.G)
+    a = sparsemax(torch.cat([z.flatten(), net.nu.view(1)]))
+    ac = a[:-1].view(net.G, net.G)
+    Ar = torch.zeros(len(sel.A), dtype=a.dtype).index_add(
+        0, torch.as_tensor(sel.cell_win), ac[sel.rc[:, 0], sel.rc[:, 1]])
+    ((Ar * v[:-1]).sum() + a[-1] * v[-1]).backward()
+    ref = _grads(net)
+    for n in ('scorer.stem.weight', 'scorer.out.bias', 'log_beta', 'nu'):
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    assert float(ref['nu'].abs()) > 0
+
+
+def test_P17c_stopping_with_null_is_minimal():
+    for seed in range(6):
+        _, net = _null_net(seed=seed)
+        net.eval()
+        with torch.no_grad():
+            net.W.weight.mul_(0.2 + 2 * seed)
+            net.u_null.normal_()
+        for x in (image(i) for i in range(10)):
+            sel = net.select(x)
+            if not 0 < sel.a_null < 1:
+                continue
+            with torch.no_grad():
+                f = net.evidence_all(x, sel)
+            nl = net._null_part(sel, torch.float64)
+            need = net.needed_windows(torch.as_tensor(sel.A), f, nl, sel.a_null)
+            if need > 0:
+                part = net.b.detach() + nl + (torch.as_tensor(sel.A[:need - 1]).unsqueeze(1)
+                                              * f[:need - 1]).sum(0)
+                assert not net._decided(part, 1 - sel.a_null - float(sel.A[:need - 1].sum()))
+            if need < len(sel.A):
+                part = net.b.detach() + nl + (torch.as_tensor(sel.A[:need]).unsqueeze(1) * f[:need]).sum(0)
+                assert net._decided(part, 1 - sel.a_null - float(sel.A[:need].sum()))

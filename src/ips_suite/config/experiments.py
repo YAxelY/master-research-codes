@@ -320,3 +320,8 @@ def make_v2_conf(run_name):
 SUP = dict(cell=8, win_cells=8, scorer_width=32, scorer_depth=6, beta_init=300.0,
            max_windows=64, enc_chunk=16, tile_cells=32, scales=[64])
 reg('ddr_sup64', DDR_BASE, 'support', 'support', 'sparse support, windows of 64', **SUP)
+# amendment of 2026-12-14: a "nothing here" entry in the sparsemax, so that an
+# image with nothing to find can encode no window (probe-support: without it,
+# images with nothing to find used the most windows)
+reg('ddr_sup64n', DDR_BASE, 'support', 'support', 'sparse support with a null entry',
+    null_cell=True, **SUP)
