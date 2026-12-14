@@ -204,6 +204,14 @@ def hub_repo(args, accounts):
     return hub
 
 
+def busy(account, slug):
+    """True when the notebook's current version is queued or running: a new
+    version pushed now would replace it (seen on 2026-12-14: a queued
+    analysis was replaced by the next one pushed to the same notebook)."""
+    check = account.kaggle_quiet('kernels', 'status', f"{account.username}/{slug}")
+    return check.returncode == 0 and ('QUEUED' in check.stdout or 'RUNNING' in check.stdout)
+
+
 def launch_analysis(args):
     analyses = json.loads(ANALYSES.read_text())
     if args.analysis not in analyses:
@@ -215,12 +223,16 @@ def launch_analysis(args):
     tag = time.strftime('%Y-%m-%d_%H%M') + f"_{args.analysis}"
     notebook = notebook_with_settings(analysis_settings_cell(args.analysis, hub, tag, commit),
                                       ANALYSIS_NOTEBOOK)
-    metadata = kernel_metadata(account.username, ANALYSIS_SLUG, ANALYSIS_NOTEBOOK.name,
+    slug = args.slug or ANALYSIS_SLUG
+    metadata = kernel_metadata(account.username, slug, ANALYSIS_NOTEBOOK.name,
                                gpu=args.gpu or spec['gpu'], datasets=spec['datasets'])
-    print(f"{account.username}/{ANALYSIS_SLUG}: analysis {args.analysis} ({spec['description']}), "
+    print(f"{account.username}/{slug}: analysis {args.analysis} ({spec['description']}), "
           f"outputs to {hub}: ips-suite-v3/analysis/{tag}/, code {commit}")
     if args.dry_run:
         return 0
+    if not args.force and busy(account, slug):
+        print(f"{account.username}/{slug} is queued or running: not pushed (--force replaces it)")
+        return 1
     publish_token_dataset(account, replace=args.refresh_token)
     return push(account, notebook, metadata)
 
@@ -243,6 +255,10 @@ def launch(args):
               + (f", code check on {args.smoke} images per split" if args.smoke else '')
               + f", code {commit}, hub {hub}")
         if not args.dry_run:
+            if not args.force and busy(account, args.slug):
+                print(f"{account.username}/{args.slug} is queued or running: not pushed (--force replaces it)")
+                plan['failed'].append(account.username)
+                continue
             publish_token_dataset(account, replace=args.refresh_token)
             notebook = notebook_with_settings(settings_cell(args, hub, shard, commit))
             metadata = kernel_metadata(account.username, args.slug)
@@ -256,7 +272,7 @@ def launch(args):
 
 
 def status(args):
-    slug = ANALYSIS_SLUG if args.analysis else args.slug
+    slug = args.slug or (ANALYSIS_SLUG if args.analysis else TRAINING_SLUG)
     codes = [account.kaggle('kernels', 'status', f"{account.username}/{slug}").returncode
              for account in load_accounts(args)]
     return max(codes)
@@ -275,8 +291,12 @@ def main():
     ap.add_argument('--hub-every', type=int, default=2)
     ap.add_argument('--analysis', help="name of an analysis in analysis/registry.json")
     ap.add_argument('--gpu', action='store_true', help="give the analysis a GPU")
-    ap.add_argument('--slug', default=TRAINING_SLUG,
-                    help="Kaggle notebook name; one per account keeps its attached secrets")
+    ap.add_argument('--slug', default=None,
+                    help="Kaggle notebook name; one per account keeps its attached secrets "
+                         f"(default {TRAINING_SLUG}, or {ANALYSIS_SLUG} with --analysis)")
+    ap.add_argument('--force', action='store_true',
+                    help="push even when the notebook's current version is queued or running "
+                         "(it is then replaced)")
     ap.add_argument('--accelerator', help="passed to kaggle kernels push")
     ap.add_argument('--refresh-token', action='store_true',
                     help="replace the Hugging Face token stored on Kaggle")
@@ -290,6 +310,7 @@ def main():
         return status(args)
     if args.analysis:
         return launch_analysis(args)
+    args.slug = args.slug or TRAINING_SLUG
     if not args.runs:
         ap.error("--runs is required to launch")
     return launch(args)
