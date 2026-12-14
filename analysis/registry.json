@@ -94,5 +94,22 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-explore": {
+    "description": "design probe 4, version 3: exploration noise in the sparsemax (design \u00a78b S1), synthetic spots, four variants of the null-entry model",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_support.py",
+      "--part",
+      "synth",
+      "--synth-set",
+      "explore",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

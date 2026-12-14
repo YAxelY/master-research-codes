@@ -17,7 +17,13 @@ A. Costs, random images, random weights.
        tell it): training step peak (16 images, given one at a time from the
        CPU), inference time and peak with every window and with the stopping
        rule. IPS 66 and the full image measured in the same session.
-B. Synthetic check (design R1). Version 2 (2026-12-14): the model with and
+B. Synthetic check (design R1). Version 3 (2026-12-14, --synth-set explore):
+   exploration noise (design §8b S1) on the model with the null entry:
+   no noise (reference, same session), eps 0.3 and 1.0 with one draw per
+   window, eps 0.3 with one draw per cell; noise decreasing to 0 at 80 % of
+   the epochs. Main measure: spot_in_window and spot recall on the test set
+   (version 1: the learned support found 4 % of the spots).
+   Version 2 Version 2 (2026-12-14): the model with and
    without the null entry (the frozen-scorer control was run in version 1);
    added measures: spot inside a window, distance from each spot to the
    support, accuracy with every window's evidence replaced by the mean
@@ -303,9 +309,10 @@ def qwk(y, p, n=5):
     return float(1 - (w * O).sum() / max((w * E).sum(), 1e-12))
 
 
-def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null_cell=False):
+def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null_cell=False,
+                **extra):
     set_seed(seed)
-    conf = sup_conf(512, null_cell=null_cell)
+    conf = sup_conf(512, null_cell=null_cell, n_epoch=epochs, **extra)
     conf.pad_value = [0.0, 0.0, 0.0]
     net = build_model(conf, device)
     params = [p for n, p in net.named_parameters()
@@ -316,6 +323,8 @@ def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null
     hist = []
     for ep in range(epochs):
         net.train()
+        net.reseed(seed * 1000 + ep)
+        net.set_epoch(ep)
         perm = np.random.default_rng(seed + ep).permutation(len(data_tr))
         tot, t0 = 0.0, time.perf_counter()
         for s in range(0, len(perm), B):
@@ -334,9 +343,10 @@ def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null
         hist.append({'epoch': ep + 1, 'loss': tot / len(perm), 's': time.perf_counter() - t0,
                      'train_windows_mean': lg.get('windows_mean'), 'capped': lg.get('capped_images'),
                      'beta': lg.get('beta'), 'null_weight_mean': lg.get('null_weight_mean'),
-                     'no_window_images': lg.get('no_window_images'), **{f'val_{k}': v for k, v in ev.items()
+                     'no_window_images': lg.get('no_window_images'),
+                     'explored_share': lg.get('explored_share_mean'), 'perturb_eps': lg.get('perturb_eps'), **{f'val_{k}': v for k, v in ev.items()
                                                  if not isinstance(v, dict)}})
-        log(f"  {'frozen' if freeze_scorer else 'learned'}{' null' if null_cell else ''} ep {ep + 1}: {hist[-1]}")
+        log(f"  {'frozen' if freeze_scorer else 'learned'}{' null' if null_cell else ''} {extra} ep {ep + 1}: {hist[-1]}")
     return net, hist
 
 
@@ -408,7 +418,17 @@ def eval_synth(net, data):
             'needed_by_class': {int(k): float(np.mean(v)) for k, v in sorted(need.items())}}
 
 
-def part_synth(n_tr, n_te, epochs, res):
+SYNTH_SETS = {
+    'v2': [('learned_scorer', dict(null_cell=False)),
+           ('learned_scorer_null', dict(null_cell=True))],
+    'explore': [('null_no_noise', dict(null_cell=True)),
+                ('null_eps0.3_window', dict(null_cell=True, perturb=0.3)),
+                ('null_eps1.0_window', dict(null_cell=True, perturb=1.0)),
+                ('null_eps0.3_cell', dict(null_cell=True, perturb=0.3, perturb_block=1))],
+}
+
+
+def part_synth(n_tr, n_te, epochs, res, which='v2'):
     rng = np.random.default_rng(0)
     t0 = time.perf_counter()
     data = []
@@ -421,8 +441,9 @@ def part_synth(n_tr, n_te, epochs, res):
     res['B_spot_area_share'] = float(np.mean([
         sum((2 * (r + 4) + 1) ** 2 for _, _, r in d[2]) / 512 ** 2 for d in te]))
     B = {}
-    for name, null in (('learned_scorer', False), ('learned_scorer_null', True)):
-        net, hist = train_synth(False, tr, te, epochs, null_cell=null)
+    res['B_set'] = which
+    for name, kw in SYNTH_SETS[which]:
+        net, hist = train_synth(False, tr, te, epochs, **kw)
         ev = eval_synth(net, te)
         B[name] = {'test': ev, 'history': hist}
         print('B', name, ev, flush=True)
@@ -436,6 +457,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--part', default='all', choices=('costs', 'synth', 'fair', 'all'))
     ap.add_argument('--costs-sizes', default='896,1792,3584')
+    ap.add_argument('--synth-set', default='v2', choices=sorted(SYNTH_SETS))
     ap.add_argument('--smoke', action='store_true', help="CPU test: tiny sizes")
     a = ap.parse_args()
     out = Path(a.out)
@@ -455,9 +477,9 @@ def main():
         (out / 'summary.json').write_text(json.dumps(res, indent=1))
     if a.part in ('synth', 'all'):
         if a.smoke:
-            part_synth(16, 16, 1, res)
+            part_synth(16, 16, 2, res, a.synth_set)
         else:
-            part_synth(2000, 500, 12, res)
+            part_synth(2000, 500, 12, res, a.synth_set)
     (out / 'summary.json').write_text(json.dumps(res, indent=1))
     print(json.dumps({k: v for k, v in res.items() if k != 'B_synthetic'}, indent=1))
 

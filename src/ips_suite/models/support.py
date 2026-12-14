@@ -40,6 +40,22 @@ and encode no window. nu starts at the median, over the first 16 training
 images, of the point halfway between each image's threshold and its top
 score, so that it is in the support (sparsemax gives no gradient outside it).
 
+Option perturb (design v3, §8b S1, 2026-12-14): exploration. Sparsemax gives
+no gradient to a cell outside the support, so a lesion the scorer never
+ranks high is never looked at and never learned. In training, Gaussian noise
+is added to the scores before the support is chosen (perturbed optimisers,
+Berthet et al., NeurIPS 2020): z~ = z + sigma xi, one draw xi ~ N(0, 1) per
+block of `perturb_block` cells (default: one window), on a block grid shifted
+at random for each image, so that the cells the noise brings in come as
+windows and not as scattered single cells. sigma = eps * std(z) of the image
+(held constant in the gradient), so that the noise cannot be escaped by
+scaling the scores up. eps decreases linearly from `perturb` at the first
+epoch to 0 at `perturb_until` x n_epoch, and the last epochs train exactly
+the model used at inference (no noise in evaluation). With the noise drawn,
+the loss is a continuous, piecewise smooth function of the scores, and the
+two passes differentiate it exactly (pathwise gradient, test): the same
+draw is used by both passes. The null entry gets its own draw.
+
 Crops: the scorer and the encoder read only crops of the image, each padded
 on its own, so the image can stay on the CPU and is never copied whole.
 
@@ -249,6 +265,12 @@ class SupportNet(nn.Module):
             self.u_null = nn.Parameter(torch.zeros(D))
             self.register_buffer('nu_ready', torch.zeros((), dtype=torch.bool))
             self._nu_init = []
+        # exploration noise (option perturb, see the module text)
+        self.perturb = float(conf.get('perturb', 0.0) or 0.0)
+        self.perturb_until = float(conf.get('perturb_until', 0.8))
+        self.perturb_block = int(conf.get('perturb_block', 0) or self.k)
+        self._epoch = 0
+        self._gen = torch.Generator().manual_seed(int(conf.get('seed', 0) or 0))
 
         # what the evaluation code expects of a patch model
         self.M = self.max_windows or 64                # windows kept in the saved predictions
@@ -268,8 +290,28 @@ class SupportNet(nn.Module):
                 m.eval()
         return self
 
-    def reseed(self, seed):                         # nothing random in this model
-        pass
+    def reseed(self, seed):                         # only the exploration noise is random
+        self._gen.manual_seed(int(seed))
+
+    def set_epoch(self, ep):
+        self._epoch = int(ep)
+
+    def perturb_eps(self):
+        """eps of the exploration noise at the current epoch (0 in evaluation)."""
+        if not self.training or self.perturb <= 0:
+            return 0.0
+        end = self.perturb_until * float(self.conf.n_epoch)
+        return self.perturb * max(0.0, 1.0 - self._epoch / end) if end > 0 else 0.0
+
+    def noise_map(self, G, sigma):
+        """(G, G) noise, one N(0, sigma^2) draw per block of perturb_block
+        cells, block grid shifted at random; float64, CPU."""
+        b = self.perturb_block
+        off = torch.randint(0, b, (2,), generator=self._gen)
+        nb = -(-(G + b) // b)
+        xi = torch.randn(nb, nb, generator=self._gen, dtype=torch.float64)
+        xi = xi.repeat_interleave(b, 0).repeat_interleave(b, 1)
+        return sigma * xi[int(off[0]):int(off[0]) + G, int(off[1]):int(off[1]) + G]
 
     def pop_log(self):
         L, self._log = self._log, []
@@ -283,6 +325,8 @@ class SupportNet(nn.Module):
                 'capped_images': int(a['capped'].sum()),
                 'null_weight_mean': float(a['null'].mean()),
                 'no_window_images': int((a['windows'] == 0).sum()),
+                'explored_share_mean': float(a['explored'].mean()),
+                'perturb_eps': float(a['eps'].mean()),
                 'n_images': len(L),
                 'beta': float(self.log_beta.exp())}
 
@@ -336,6 +380,17 @@ class SupportNet(nn.Module):
                 if len(self._nu_init) >= NU_INIT:
                     self.nu_ready.fill_(True)
             zn = float(self.nu)
+        eps = self.perturb_eps()
+        noise, n_null, clean = None, 0.0, None
+        if eps > 0:
+            sigma = eps * float(z.double().std())
+            noise = self.noise_map(self.G, sigma)
+            n_null = sigma * float(torch.randn((), generator=self._gen, dtype=torch.float64))
+            zc0 = z.flatten() if zn is None else torch.cat([z.flatten(), z.new_tensor([zn])])
+            clean = (z > sparsemax_tau(zc0)).cpu().numpy()
+            z = z + noise.to(z.device, z.dtype)
+            if zn is not None:
+                zn = zn + n_null
         zall = z.flatten() if zn is None else torch.cat([z.flatten(), z.new_tensor([zn])])
         tau = sparsemax_tau(zall)
         sup = (z > tau).cpu().numpy()
@@ -360,6 +415,8 @@ class SupportNet(nn.Module):
             capped = True
         a = zc - tau
         a_null = max(zn - tau, 0.0) if zn is not None else 0.0
+        cell_noise = (noise[torch.as_tensor(rc[:, 0]), torch.as_tensor(rc[:, 1])].numpy()
+                      if noise is not None else np.zeros(len(rc)))
         A = np.bincount(cell_win, weights=a, minlength=len(win_rc))
         order = np.argsort(-A, kind='stable')           # heaviest window first
         inv = np.empty_like(order)
@@ -368,11 +425,13 @@ class SupportNet(nn.Module):
                               a=a, win_rc=win_rc[order], win_region=win_region[order],
                               A=A[order], n_regions=int(len(np.unique(region))),
                               n_regions_before_cap=int(n_reg), capped=capped,
-                              a_null=float(a_null))
+                              a_null=float(a_null), cell_noise=cell_noise,
+                              null_noise=float(n_null), noise=noise)
         if self.training:
+            explored = float((~clean[rc[:, 0], rc[:, 1]]).mean()) if clean is not None and len(rc) else 0.0
             self._log.append({'cells': len(rc), 'regions': sel.n_regions,
                               'windows': len(sel.win_rc), 'capped': float(capped),
-                              'null': float(a_null)})
+                              'null': float(a_null), 'explored': explored, 'eps': eps})
         return sel
 
     def weights(self, img, sel):
@@ -390,17 +449,18 @@ class SupportNet(nn.Module):
             wi = torch.as_tensor(sel.cell_win, device=zw.device)
             dr = torch.as_tensor(sel.rc[:, 0] - sel.win_rc[sel.cell_win, 0], device=zw.device)
             dc = torch.as_tensor(sel.rc[:, 1] - sel.win_rc[sel.cell_win, 1], device=zw.device)
-            zs = zw[wi, dr, dc]
+            zs = zw[wi, dr, dc] + torch.as_tensor(sel.cell_noise, device=zw.device, dtype=zw.dtype)
         else:
             zs = torch.zeros(0, device=self.device, dtype=dt)
             wi = torch.zeros(0, dtype=torch.long, device=self.device)
         zsum, n = zs.sum(), zs.numel()
         if null_in:
-            zsum, n = zsum + self.nu.to(dt), n + 1
+            nu = self.nu.to(dt) + sel.null_noise
+            zsum, n = zsum + nu, n + 1
         tau = (zsum - 1) / n
         a = zs - tau
         A = torch.zeros(len(sel.win_rc), device=self.device, dtype=a.dtype).index_add(0, wi, a)
-        a_null = (self.nu.to(dt) - tau) if null_in else torch.zeros((), device=self.device, dtype=dt)
+        a_null = (nu - tau) if null_in else torch.zeros((), device=self.device, dtype=dt)
         return A, a_null
 
     # ------------------------------------------------------------- evidence

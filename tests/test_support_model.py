@@ -496,3 +496,138 @@ def test_P17c_stopping_with_null_is_minimal():
             if need < len(sel.A):
                 part = net.b.detach() + nl + (torch.as_tensor(sel.A[:need]).unsqueeze(1) * f[:need]).sum(0)
                 assert net._decided(part, 1 - sel.a_null - float(sel.A[:need].sum()))
+
+
+# ---------------------------------------------------------------- P18: exploration
+def _pert_net(seed=0, eps=0.5, null=False, **kw):
+    conf, net = small(seed=seed, perturb=eps, perturb_until=0.8, null_cell=null, **kw)
+    conf.n_epoch = 10
+    net.train()
+    return conf, net
+
+
+def test_P18_no_noise_in_evaluation_or_when_off():
+    """perturb changes nothing at inference, and perturb = 0 is the plain model."""
+    _, a = small(seed=3)
+    _, b = _pert_net(seed=3)
+    x = image(2)
+    a.eval(), b.eval()
+    sa, sb = a.select(x), b.select(x)
+    assert np.array_equal(sa.rc, sb.rc) and np.allclose(sa.A, sb.A)
+    assert b.perturb_eps() == 0.0
+    a.train()
+    assert a.perturb_eps() == 0.0
+
+
+def test_P18b_schedule_decreases_linearly_to_zero():
+    _, net = _pert_net(eps=0.6)
+    got = []
+    for ep in range(10):
+        net.set_epoch(ep)
+        got.append(net.perturb_eps())
+    assert got[0] == pytest.approx(0.6) and got[4] == pytest.approx(0.6 * (1 - 4 / 8))
+    assert all(g == 0.0 for g in got[8:])
+    assert all(x >= y for x, y in zip(got, got[1:]))
+
+
+def test_P18c_noise_is_one_draw_per_block_and_reproducible():
+    _, net = _pert_net(perturb_block=4)
+    net.reseed(11)
+    m1 = net.noise_map(net.G, 1.0)
+    net.reseed(11)
+    m2 = net.noise_map(net.G, 1.0)
+    assert torch.equal(m1, m2)
+    # constant on blocks of 4 x 4 cells of a shifted grid: at most 2 distinct
+    # values along any 4 consecutive cells, and few distinct values overall
+    nb = -(-net.G // 4) + 1
+    assert len(torch.unique(m1)) <= nb * nb
+    for r in range(net.G):
+        assert len(torch.unique(m1[r])) <= nb
+    x = image(1)
+    net.reseed(3)
+    s1 = net.select(x)
+    net.reseed(3)
+    s2 = net.select(x)
+    assert np.array_equal(s1.rc, s2.rc) and np.allclose(s1.A, s2.A)
+
+
+def test_P18d_weights_equal_sparsemax_over_the_whole_noisy_map():
+    """With the noise drawn, the window weights and their gradient equal those
+    of sparsemax over every cell of z + noise (pathwise derivative)."""
+    _, net = _pert_net(eps=0.1, perturb_block=1)   # one draw per cell: the noise
+    for i in range(100):                            # cannot cancel out of the sparsemax
+        x = image(i)
+        net.reseed(5)
+        sel = net.select(x)
+        if len(sel.cell_noise) > 1 and np.ptp(sel.cell_noise) > 0:
+            break
+    else:
+        pytest.fail('no suitable image')
+    v = torch.randn(len(sel.A), dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    net.zero_grad(set_to_none=True)
+    A, _ = net.weights(x, sel)
+    assert torch.allclose(A.detach(), torch.as_tensor(sel.A), atol=1e-10)
+    (A * v).sum().backward()
+    got = _grads(net)
+    net.zero_grad(set_to_none=True)
+    z = net.scores(x, 0, net.G, 0, net.G) + sel.noise
+    a = sparsemax(z.flatten()).view(net.G, net.G)
+    Ar = torch.zeros(len(sel.A), dtype=a.dtype).index_add(
+        0, torch.as_tensor(sel.cell_win), a[sel.rc[:, 0], sel.rc[:, 1]])
+    assert abs(float(a.detach().sum()) - 1) < 1e-10
+    (Ar * v).sum().backward()
+    ref = _grads(net)
+    for n in ('scorer.stem.weight', 'scorer.out.weight', 'scorer.out.bias', 'log_beta'):
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+@pytest.mark.parametrize('null', [False, True])
+def test_P18e_two_pass_gradient_with_noise_equals_whole_graph(null):
+    conf, net = _pert_net(eps=0.1, null=null, enc_chunk=2, perturb_block=1)
+    if null:
+        with torch.no_grad():
+            net.u_null.normal_()
+        for i in range(20):                       # let nu take its start value
+            net.select(image(100 + i))
+    crit = IPSLoss(conf.eps)
+    imgs = torch.stack([image(i) for i in range(3)])
+    lab = torch.tensor([0, 2, 4])
+    # a draw where the noise varies over the support (and, with the null
+    # entry, the null shares the weight with windows in some image)
+    for seed in range(200):
+        net.reseed(seed)
+        sels = [net.select(x) for x in imgs]
+        if all(len(s.cell_noise) > 1 and np.ptp(s.cell_noise) > 0 for s in sels) and \
+                (not null or any(0 < s.a_null < 1 for s in sels)):
+            break
+    else:
+        pytest.fail('no suitable draw')
+    net.reseed(seed)
+    sels = [net.select(x) for x in imgs]
+    net.zero_grad(set_to_none=True)
+    logits = torch.stack([net.forward_one(x, s) for x, s in zip(imgs, sels)])
+    crit(logits, lab).backward()
+    ref = _grads(net)
+    net.reseed(seed)
+    net.zero_grad(set_to_none=True)
+    lg2, _ = net.step(imgs, lab, crit, train=True)
+    got = _grads(net)
+    assert torch.allclose(lg2, logits.detach(), atol=1e-12)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+def test_P18f_noise_brings_in_cells_outside_the_clean_support():
+    """The point of the option: in training, cells the clean scores leave out
+    enter the support (and so receive gradient); the share is logged."""
+    _, net = _pert_net(eps=1.0)
+    net.reseed(0)
+    for i in range(8):
+        net.select(image(i))
+    log = net.pop_log()
+    assert log['explored_share_mean'] > 0 and log['perturb_eps'] == pytest.approx(1.0)
+    net.set_epoch(9)                              # past perturb_until: no noise
+    for i in range(4):
+        net.select(image(i))
+    log = net.pop_log()
+    assert log['explored_share_mean'] == 0 and log['perturb_eps'] == 0
