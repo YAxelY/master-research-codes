@@ -111,5 +111,18 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-refute": {
+    "description": "design probe 5: falsification suite, five synthetic tasks built against design v3 (count, many, xor, quadrant, faint), SupportNet against IPS as the original code",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_refute.py",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

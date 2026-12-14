@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Probe 5 (2026-12-14): falsification suite of design v3. Synthetic tasks
+built so that SupportNet should FAIL on some of them, each run against IPS
+as the original code (ddr_ips66_orig settings, no projector), same images,
+same optimiser, same epochs. Verification protocol step 3 (research
+framework, "Checking what an agent proposes"); design v3 §5a.
+
+    python analysis/probe_refute.py --out DIR [--tasks count,many,xor,quadrant,faint] [--smoke]
+
+Images of 512 px: smooth background and pixel noise as probe_support part B.
+Tasks, and the claim each one attacks:
+
+  count     class = number of bright spots (0-4), 0-3 rings as distractors.
+            Reference task (probe_support B).
+  many      class = (number of spots) / 4, with 0, 4, 8, 12 or 16 spots.
+            Attacks "no hand-set count": IPS keeps M = 10 patches; SupportNet
+            has no budget but its weights sum to 1 (and a time guard of 64).
+  xor       spots present or not, rings present or not (1-2 of each);
+            class 1 if exactly one kind is present. Attacks the additive
+            read-out (design §5a): with evidence computed per window, the
+            logit difference of an image with both kinds is a weighted
+            average of window evidence that, on images with one kind, must
+            favour class 1. IPS's transformer read-out is not bound by this.
+  quadrant  class = number of image quadrants holding spots (0-4); each
+            such quadrant holds 1 to 3 spots, so the count of spots does not
+            give the class. Attacks position: neither model gives the
+            encoder the position of a patch (as in the original IPS).
+            Clinical analogue: the 4-2-1 rule of severe non-proliferative DR
+            counts quadrants, not lesions.
+  faint     class = density level l (0-4), 8 l faint spots (amplitude 0.5,
+            noise 0.3). Attacks sparse local evidence: the class is spread
+            over many weak cells; few windows see little of it.
+
+Measured on 500 test images per task: accuracy, quadratic kappa, confusion
+matrix; share of objects (spots and rings) whose centre is inside a window or
+patch looked at; windows encoded (SupportNet; IPS always encodes M).
+"""
+import argparse
+import copy
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from probe_common import np, torch, device, set_seed                                  # noqa: E402
+from probe_support import CUDA, qwk, reset, rgb, sup_conf                             # noqa: E402
+from ips_suite.config.experiments import make_conf                                   # noqa: E402
+from ips_suite.evaluation.metrics import IPSLoss                                     # noqa: E402
+from ips_suite.models.batching import _embed_from_store, _fill_store, _new_store     # noqa: E402
+from ips_suite.models.factory import build_model                                     # noqa: E402
+
+S = 512
+TASKS = ('count', 'many', 'xor', 'quadrant', 'faint')
+
+
+# ------------------------------------------------------------------ images
+def task_image(rng, task):
+    """(S, S) image, class, objects [(cy, cx, r, kind)] with kind 'spot' or 'ring'."""
+    yy, xx = np.mgrid[0:S, 0:S].astype(np.float32)
+    low = rng.normal(0, 1, (8, 8)).astype(np.float32)
+    bg = np.kron(low, np.ones((S // 8, S // 8), np.float32))
+    k = np.ones(S // 8, np.float32) / (S // 8)
+    bg = np.apply_along_axis(lambda r: np.convolve(r, k, 'same'), 0, bg)
+    bg = np.apply_along_axis(lambda r: np.convolve(r, k, 'same'), 1, bg)
+    img = 0.5 * bg + 0.3 * rng.normal(0, 1, (S, S)).astype(np.float32)
+    centres, objs = [], []
+
+    def place(box=(24, S - 24, 24, S - 24), sep=40):
+        for _ in range(200):
+            c = np.array([rng.integers(box[0], box[1]), rng.integers(box[2], box[3])])
+            if all(np.abs(c - d).max() > sep for d in centres):
+                break
+        centres.append(c)
+        return c
+
+    def spot(c, amp=2.0):
+        r = rng.uniform(3, 5)
+        nonlocal img
+        img = img + amp * np.exp(-((yy - c[0]) ** 2 + (xx - c[1]) ** 2) / (2 * r * r))
+        objs.append((int(c[0]), int(c[1]), float(r), 'spot'))
+
+    def ring(c):
+        r = rng.uniform(3, 5)
+        nonlocal img
+        d = np.sqrt((yy - c[0]) ** 2 + (xx - c[1]) ** 2)
+        img = img + 2.0 * np.exp(-((d - r) ** 2) / 2.0)
+        objs.append((int(c[0]), int(c[1]), float(r), 'ring'))
+
+    if task == 'count':
+        y = int(rng.integers(0, 5))
+        for _ in range(y):
+            spot(place())
+        for _ in range(int(rng.integers(0, 4))):
+            ring(place())
+    elif task == 'many':
+        y = int(rng.integers(0, 5))
+        for _ in range(4 * y):
+            spot(place(sep=28))
+    elif task == 'xor':
+        a, b = bool(rng.integers(0, 2)), bool(rng.integers(0, 2))
+        y = int(a != b)
+        # 100 px apart: no window or patch of 64 px holds a spot and a ring
+        if a:
+            for _ in range(int(rng.integers(1, 3))):
+                spot(place(sep=100))
+        if b:
+            for _ in range(int(rng.integers(1, 3))):
+                ring(place(sep=100))
+    elif task == 'quadrant':
+        y = int(rng.integers(0, 5))
+        h = S // 2
+        quads = rng.permutation(4)[:y]
+        for q in quads:
+            r0, c0 = (q // 2) * h, (q % 2) * h
+            for _ in range(int(rng.integers(1, 4))):
+                spot(place((r0 + 24, r0 + h - 24, c0 + 24, c0 + h - 24), sep=30))
+    elif task == 'faint':
+        y = int(rng.integers(0, 5))
+        for _ in range(8 * y):
+            spot(place(sep=20), amp=0.5)
+    else:
+        raise ValueError(task)
+    return torch.from_numpy(img.astype(np.float32)), y, objs
+
+
+def n_class_of(task):
+    return 2 if task == 'xor' else 5
+
+
+# ------------------------------------------------------------------ models
+def build(kind, n_class):
+    if kind == 'sup':
+        c = sup_conf(S, null_cell=True)
+    else:
+        c = copy.deepcopy(make_conf('ddr_ips66_orig', 42))
+        c.img_size, c.scales = S, [64]
+    c.n_class = n_class
+    c.pad_value = [0.0, 0.0, 0.0]
+    return c, build_model(c, device)
+
+
+def windows_of_model(net, kind, img):
+    """Top-left px and side of what the model looked at in this image."""
+    if kind == 'sup':
+        sel = net.select(img)
+        return sel.win_rc * net.cell, net.p, len(sel.win_rc)
+    keep = net.ips(img)
+    sizes = net.spec.sizes
+    return keep[:, 1:].cpu().numpy(), sizes[0], int(keep.shape[0])
+
+
+def ips_batch(net, imgs, lab, crit, train):
+    """As the suite's run_epoch for IPS: select per image, then one batch."""
+    st = _new_store(len(net.spec.sizes))
+    for k in range(imgs.shape[0]):
+        _fill_store(net, st, imgs[k], net.ips(imgs[k]), k)
+    with (torch.enable_grad() if train else torch.no_grad()):
+        logits = net.classify(_embed_from_store(net, st, imgs.shape[0]))
+        loss = crit(logits, lab)
+        if train:
+            loss.backward()
+    return logits.detach(), loss.detach()
+
+
+def train_eval(kind, task, tr, te, epochs, seed=0, log=print):
+    set_seed(seed)
+    nc = n_class_of(task)
+    conf, net = build(kind, nc)
+    if kind == 'sup':
+        conf.n_epoch = epochs
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.1)
+    crit = IPSLoss()
+    B, hist = 16, []
+    for ep in range(epochs):
+        net.train()
+        if kind == 'sup':
+            net.reseed(seed * 1000 + ep)
+            net.set_epoch(ep)
+        perm = np.random.default_rng(seed + ep).permutation(len(tr))
+        tot, t0 = 0.0, time.perf_counter()
+        for s in range(0, len(perm), B):
+            idx = perm[s:s + B]
+            imgs = torch.stack([rgb(tr[i][0]) for i in idx])
+            lab = torch.tensor([tr[i][1] for i in idx], device=device)
+            opt.zero_grad()
+            if kind == 'sup':
+                _, loss = net.step(imgs, lab, crit, train=True)
+            else:
+                _, loss = ips_batch(net, imgs if net.loading == 'lazy' else imgs.to(device), lab, crit, True)
+            opt.step()
+            tot += float(loss) * len(idx)
+        if kind == 'sup':
+            net.pop_log()
+        ev = evaluate(net, kind, te[:200], nc)
+        hist.append({'epoch': ep + 1, 'loss': tot / len(perm), 's': time.perf_counter() - t0,
+                     'val_accuracy': ev['accuracy'], 'val_kappa': ev['kappa'],
+                     'val_windows_mean': ev['windows_mean']})
+        log(f"  {kind} {task} ep {ep + 1}: {hist[-1]}")
+    ev = evaluate(net, kind, te, nc)
+    del net, opt
+    reset()
+    return ev, hist
+
+
+@torch.no_grad()
+def evaluate(net, kind, data, nc):
+    net.eval()
+    crit = IPSLoss()
+    y, p, seen, nwin = [], [], {'spot': [], 'ring': []}, []
+    for s in range(0, len(data), 16):
+        chunk = data[s:s + 16]
+        imgs = torch.stack([rgb(d[0]) for d in chunk])
+        lab = torch.tensor([d[1] for d in chunk], device=device)
+        if kind == 'sup':
+            logits, _ = net.step(imgs, lab, crit, train=False)
+        else:
+            logits, _ = ips_batch(net, imgs if net.loading == 'lazy' else imgs.to(device), lab, crit, False)
+        for d, lg, x in zip(chunk, logits, imgs):
+            y.append(d[1])
+            p.append(int(lg.argmax()))
+            tl, side, n = windows_of_model(net, kind, x if kind == 'sup' or net.loading == 'lazy'
+                                           else x.to(device))
+            nwin.append(n)
+            for cy, cx, _, kd in d[2]:
+                inside = bool(len(tl) and ((tl[:, 0] <= cy) & (cy < tl[:, 0] + side)
+                                           & (tl[:, 1] <= cx) & (cx < tl[:, 1] + side)).any())
+                seen[kd].append(float(inside))
+    y, p = np.array(y), np.array(p)
+    cm = np.zeros((nc, nc), int)
+    for a, b in zip(y, p):
+        cm[a, b] += 1
+    return {'accuracy': float((y == p).mean()), 'kappa': qwk(y, p, nc),
+            'confusion': cm.tolist(), 'majority_accuracy': float(np.bincount(y).max() / len(y)),
+            'spots_looked_at': float(np.mean(seen['spot'])) if seen['spot'] else float('nan'),
+            'rings_looked_at': float(np.mean(seen['ring'])) if seen['ring'] else float('nan'),
+            'windows_mean': float(np.mean(nwin)), 'windows_max': int(np.max(nwin))}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--tasks', default=','.join(TASKS))
+    ap.add_argument('--smoke', action='store_true', help="CPU test: tiny sizes")
+    a = ap.parse_args()
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if not CUDA and not a.smoke:
+        sys.exit("probe_refute needs a GPU (or --smoke)")
+    n_tr, n_te, epochs = (16, 16, 1) if a.smoke else (2000, 500, 12)
+    res = {'gpu': torch.cuda.get_device_name(0) if CUDA else 'cpu', 'torch': torch.__version__,
+           'smoke': a.smoke, 'n_train': n_tr, 'n_test': n_te, 'epochs': epochs, 'tasks': {}}
+    for t_i, task in enumerate(a.tasks.split(',')):
+        rng = np.random.default_rng(100 + t_i)
+        data = [task_image(rng, task) for _ in range(n_tr + n_te)]
+        tr, te = data[:n_tr], data[n_tr:]
+        res['tasks'][task] = {}
+        for kind in ('sup', 'ips_orig'):
+            ev, hist = train_eval('sup' if kind == 'sup' else 'ips', task, tr, te, epochs)
+            res['tasks'][task][kind] = {'test': ev, 'history': hist}
+            print('R', task, kind, {k: v for k, v in ev.items() if k != 'confusion'}, flush=True)
+            (out / 'summary.json').write_text(json.dumps(res, indent=1))
+    (out / 'summary.json').write_text(json.dumps(res, indent=1))
+
+
+if __name__ == '__main__':
+    main()
