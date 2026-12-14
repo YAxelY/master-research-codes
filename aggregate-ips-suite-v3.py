@@ -79,6 +79,10 @@ PAIRS = [
     ('ddr_idx66', 'ddr_ips66_gated', 'selector and positions against IPS with the same aggregator'),
     ('ddr_idx66', 'ddr_ips66', 'the whole design against IPS'),
     ('ddr_idx66', 'ddr_base896', 'the whole design against the full image'),
+    # IPS fidelity (2026-12-14): the suite's IPS has a projector the original lacks
+    ('ddr_ips66', 'ddr_ips66_orig', "the suite's IPS (projector) against IPS as the original code"),
+    ('ddr_ips66_orig', 'ddr_base896', 'IPS as the original code against the full image'),
+    ('ddr_idx66', 'ddr_ips66_orig', 'the indexer design against IPS as the original code'),
 ]
 
 

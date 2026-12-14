@@ -56,6 +56,22 @@ the loss is a continuous, piecewise smooth function of the scores, and the
 two passes differentiate it exactly (pathwise gradient, test): the same
 draw is used by both passes. The null entry gets its own draw.
 
+Option hier_block = q (design v3, §3c, 2026-12-14): coarse-to-fine selection
+with exact pruning. A second scorer reads the image averaged over q x q
+pixels and gives one score c_b per block of q x q cells; the score of a cell
+is z_p = beta (c_b + B tanh(r_p)), r_p from the fine scorer, B = hier_bound.
+The fine term is bounded, so no cell of block b can score above
+beta (c_b + B) (plus the largest noise in the block). Blocks are refined in
+decreasing order of that bound; the sparsemax threshold over the cells
+refined so far (and the null entry) only rises as cells are added, and once
+the next bound is at or below it, no remaining cell can enter the support:
+the support, threshold and weights are those of sparsemax over the whole
+fine map (test), while the fine scorer runs only on the blocks refined.
+(Implemented in one shot, see search: the threshold over every cell's lower
+bound is itself a lower bound of the true threshold; the fine scorer runs
+on the tiles holding a block whose upper bound exceeds it.)
+The noise level of the option perturb is then set from the coarse scores.
+
 Crops: the scorer and the encoder read only crops of the image, each padded
 on its own, so the image can stay on the CPU and is never copied whole.
 
@@ -271,6 +287,15 @@ class SupportNet(nn.Module):
         self.perturb_block = int(conf.get('perturb_block', 0) or self.k)
         self._epoch = 0
         self._gen = torch.Generator().manual_seed(int(conf.get('seed', 0) or 0))
+        # coarse-to-fine selection with exact pruning (option hier_block)
+        self.hier = int(conf.get('hier_block', 0) or 0)
+        if self.hier:
+            if self.G % self.hier:
+                raise ValueError("img_size / cell must be a multiple of hier_block")
+            self.Gc = self.G // self.hier
+            self.hier_bound = float(conf.get('hier_bound', 1.0))
+            self.coarse = Scorer(conf.n_chan_in, int(conf.get('scorer_width', 32)),
+                                 int(conf.get('scorer_depth', 6)), self.cell)
 
         # what the evaluation code expects of a patch model
         self.M = self.max_windows or 64                # windows kept in the saved predictions
@@ -327,6 +352,7 @@ class SupportNet(nn.Module):
                 'no_window_images': int((a['windows'] == 0).sum()),
                 'explored_share_mean': float(a['explored'].mean()),
                 'perturb_eps': float(a['eps'].mean()),
+                'fine_scored_share_mean': float(a['blocks'].mean()),
                 'n_images': len(L),
                 'beta': float(self.log_beta.exp())}
 
@@ -346,7 +372,86 @@ class SupportNet(nn.Module):
         """Scores of the cells [r0, r1) x [c0, c1), from their pixels and the halo."""
         cs, h = self.cell, self.scorer.halo_px
         x = self.crop(img, r0 * cs - h, c0 * cs - h, (r1 - r0) * cs + 2 * h, (c1 - c0) * cs + 2 * h)
-        return self.log_beta.exp() * self.scorer(x.unsqueeze(0))[0]
+        raw = self.scorer(x.unsqueeze(0))[0]
+        if not self.hier:
+            return self.log_beta.exp() * raw
+        q = self.hier
+        br0, bc0 = r0 // q, c0 // q
+        cg = self.coarse_scores(img, br0, -(-r1 // q), bc0, -(-c1 // q))
+        ce = cg.repeat_interleave(q, 0).repeat_interleave(q, 1)
+        ce = ce[r0 - br0 * q:r1 - br0 * q, c0 - bc0 * q:c1 - bc0 * q]
+        return self.log_beta.exp() * (ce + self.hier_bound * torch.tanh(raw))
+
+    # ----------------------------------------------- coarse-to-fine (hier_block)
+    def _coarse_halo(self):
+        return self.coarse.halo_px * self.hier            # in image px
+
+    def coarse_scores(self, img, br0, br1, bc0, bc1):
+        """Raw coarse scores c_b of the blocks [br0, br1) x [bc0, bc1), from
+        the image averaged over hier x hier px (and the coarse halo)."""
+        bp, h = self.hier * self.cell, self._coarse_halo()
+        x = self.crop(img, br0 * bp - h, bc0 * bp - h, (br1 - br0) * bp + 2 * h, (bc1 - bc0) * bp + 2 * h)
+        return self.coarse(F.avg_pool2d(x.unsqueeze(0), self.hier))[0]
+
+    def coarse_at(self, img, blocks):
+        """c_b (n,) of the blocks given as (row, col), one crop each."""
+        bp, h = self.hier * self.cell, self._coarse_halo()
+        x = torch.stack([self.crop(img, r * bp - h, c * bp - h, bp + 2 * h, bp + 2 * h) for r, c in blocks])
+        return self.coarse(F.avg_pool2d(x, self.hier))[:, 0, 0]
+
+    @torch.no_grad()
+    def coarse_grid(self, img):
+        t, Gc = int(self.tile_cells), self.Gc
+        out = torch.empty(Gc, Gc, device=self.device, dtype=img.dtype)
+        for r0 in range(0, Gc, t):
+            for c0 in range(0, Gc, t):
+                r1, c1 = min(r0 + t, Gc), min(c0 + t, Gc)
+                out[r0:r1, c0:c1] = self.coarse_scores(img, r0, r1, c0, c1)
+        return out
+
+    def fine_raw_blocks(self, img, blocks):
+        """Raw fine scores r (n, q, q) of the cells of the blocks given."""
+        q, cs, h = self.hier, self.cell, self.scorer.halo_px
+        x = torch.stack([self.crop(img, r * q * cs - h, c * q * cs - h, q * cs + 2 * h, q * cs + 2 * h)
+                         for r, c in blocks])
+        return self.scorer(x)
+
+    @torch.no_grad()
+    def search(self, img, c, zn, noise):
+        """Fine scores of the tiles that can hold support cells. Every cell
+        lies in [lb, ub] = beta (c_b -+ B) (+ its noise). The sparsemax
+        threshold only rises when a score rises, so tau over the lb of every
+        cell (and the null entry) is at most the true tau: a block whose
+        largest ub is at or below it holds no support cell. The fine scorer
+        then runs tile by tile (as score_grid), on the tiles holding a block
+        that can. Returns z (G, G), -inf where not scored, and the share of
+        cells scored."""
+        q, G, Gc, t = self.hier, self.G, self.Gc, int(self.tile_cells)
+        beta = float(self.log_beta.exp())
+        ce = c.double().cpu().repeat_interleave(q, 0).repeat_interleave(q, 1)
+        lb, ub = beta * (ce - self.hier_bound), beta * (ce + self.hier_bound)
+        if noise is not None:
+            lb, ub = lb + noise, ub + noise
+        v = lb.flatten() if zn is None else torch.cat([lb.flatten(), torch.tensor([float(zn)], dtype=torch.float64)])
+        tau_lb = sparsemax_tau(v)
+        cand = (ub > tau_lb)                        # cells that may enter (by block bound)
+        cand = cand.view(Gc, q, Gc, q).any(3).any(1).repeat_interleave(q, 0).repeat_interleave(q, 1)
+        z = torch.full((G, G), float('-inf'), dtype=torch.float64)
+        n = 0
+        cs, h = self.cell, self.scorer.halo_px
+        for r0 in range(0, G, t):
+            for c0 in range(0, G, t):
+                r1, c1 = min(r0 + t, G), min(c0 + t, G)
+                if not bool(cand[r0:r1, c0:c1].any()):
+                    continue
+                x = self.crop(img, r0 * cs - h, c0 * cs - h, (r1 - r0) * cs + 2 * h, (c1 - c0) * cs + 2 * h)
+                raw = self.scorer(x.unsqueeze(0))[0].double().cpu()
+                zt = beta * (ce[r0:r1, c0:c1] + self.hier_bound * torch.tanh(raw))
+                if noise is not None:
+                    zt = zt + noise[r0:r1, c0:c1]
+                z[r0:r1, c0:c1] = zt
+                n += (r1 - r0) * (c1 - c0)
+        return z.to(self.device, img.dtype), n / float(G * G)
 
     @torch.no_grad()
     def score_grid(self, img, tile=None):
@@ -367,10 +472,13 @@ class SupportNet(nn.Module):
     @torch.no_grad()
     def select(self, img):
         """Support, regions and windows of one image (no gradient)."""
-        z = self.score_grid(img)
+        nu_init = self.null_cell and self.training and not bool(self.nu_ready)
+        c = self.coarse_grid(img) if self.hier else None
+        # whole fine map: always without hier; with hier only while nu starts
+        z = self.score_grid(img) if (not self.hier or nu_init) else None
         zn = None
         if self.null_cell:
-            if self.training and not bool(self.nu_ready):
+            if nu_init:
                 # data-dependent start: the median, over the first NU_INIT
                 # training images, of the point halfway between each image's
                 # threshold and its top score (inside the support of most)
@@ -383,15 +491,28 @@ class SupportNet(nn.Module):
         eps = self.perturb_eps()
         noise, n_null, clean = None, 0.0, None
         if eps > 0:
-            sigma = eps * float(z.double().std())
+            spread = z if not self.hier else self.log_beta.exp() * c
+            sigma = eps * float(spread.double().std())
             noise = self.noise_map(self.G, sigma)
             n_null = sigma * float(torch.randn((), generator=self._gen, dtype=torch.float64))
-            zc0 = z.flatten() if zn is None else torch.cat([z.flatten(), z.new_tensor([zn])])
-            clean = (z > sparsemax_tau(zc0)).cpu().numpy()
-            z = z + noise.to(z.device, z.dtype)
-            if zn is not None:
-                zn = zn + n_null
-        zall = z.flatten() if zn is None else torch.cat([z.flatten(), z.new_tensor([zn])])
+            if not self.hier:
+                zc0 = z.flatten() if zn is None else torch.cat([z.flatten(), z.new_tensor([zn])])
+                clean = (z > sparsemax_tau(zc0)).cpu().numpy()
+                z = z + noise.to(z.device, z.dtype)
+        zn_clean = zn
+        if zn is not None:
+            zn = zn + n_null
+        blocks = 1.0
+        if self.hier:
+            z, blocks = self.search(img, c, zn, noise)
+            if noise is not None:
+                # for the log only: clean support among the cells scored
+                zcl = z.double().cpu() - noise
+                fin = torch.isfinite(zcl)
+                v = zcl[fin] if zn_clean is None else torch.cat([zcl[fin], torch.tensor([zn_clean], dtype=torch.float64)])
+                clean = ((zcl > sparsemax_tau(v)) & fin).numpy()
+        zf = z[torch.isfinite(z)]
+        zall = zf if zn is None else torch.cat([zf, zf.new_tensor([zn])])
         tau = sparsemax_tau(zall)
         sup = (z > tau).cpu().numpy()
         lab, n_reg = components(sup)
@@ -426,12 +547,13 @@ class SupportNet(nn.Module):
                               A=A[order], n_regions=int(len(np.unique(region))),
                               n_regions_before_cap=int(n_reg), capped=capped,
                               a_null=float(a_null), cell_noise=cell_noise,
-                              null_noise=float(n_null), noise=noise)
+                              null_noise=float(n_null), noise=noise, fine_share=blocks)
         if self.training:
             explored = float((~clean[rc[:, 0], rc[:, 1]]).mean()) if clean is not None and len(rc) else 0.0
             self._log.append({'cells': len(rc), 'regions': sel.n_regions,
                               'windows': len(sel.win_rc), 'capped': float(capped),
-                              'null': float(a_null), 'explored': explored, 'eps': eps})
+                              'null': float(a_null), 'explored': explored, 'eps': eps,
+                              'blocks': blocks})
         return sel
 
     def weights(self, img, sel):
@@ -445,11 +567,18 @@ class SupportNet(nn.Module):
         if len(sel.win_rc):
             crops = torch.stack([self.crop(img, r * cs - h, c * cs - h, k * cs + 2 * h, k * cs + 2 * h)
                                  for r, c in sel.win_rc])
-            zw = self.log_beta.exp() * self.scorer(crops)          # (W, k, k)
+            zw = self.scorer(crops)                                  # (W, k, k), raw
             wi = torch.as_tensor(sel.cell_win, device=zw.device)
             dr = torch.as_tensor(sel.rc[:, 0] - sel.win_rc[sel.cell_win, 0], device=zw.device)
             dc = torch.as_tensor(sel.rc[:, 1] - sel.win_rc[sel.cell_win, 1], device=zw.device)
-            zs = zw[wi, dr, dc] + torch.as_tensor(sel.cell_noise, device=zw.device, dtype=zw.dtype)
+            zs = zw[wi, dr, dc]
+            if self.hier:
+                ublk, inv = np.unique(sel.rc // self.hier, axis=0, return_inverse=True)
+                cb = self.coarse_at(img, ublk)[torch.as_tensor(inv.reshape(-1), device=zw.device)]
+                zs = self.log_beta.exp() * (cb + self.hier_bound * torch.tanh(zs))
+            else:
+                zs = self.log_beta.exp() * zs
+            zs = zs + torch.as_tensor(sel.cell_noise, device=zw.device, dtype=zw.dtype)
         else:
             zs = torch.zeros(0, device=self.device, dtype=dt)
             wi = torch.zeros(0, dtype=torch.long, device=self.device)

@@ -17,7 +17,13 @@ A. Costs, random images, random weights.
        tell it): training step peak (16 images, given one at a time from the
        CPU), inference time and peak with every window and with the stopping
        rule. IPS 66 and the full image measured in the same session.
-B. Synthetic check (design R1). Version 3 (2026-12-14, --synth-set explore):
+B. Synthetic check (design R1). Version 5 (2026-12-14, --synth-set hier):
+   coarse-to-fine selection with exact pruning (design §3c): the null-entry
+   model with flat selection against hier_block = 4, hier_bound = 1 and 0.1,
+   same training. Then, with each trained model's weights, selection time and
+   share of cells given a fine score on synthetic images of 512, 2048 and 3584 px
+   (8 images each; spots keep their size, so larger images are sparser).
+   Version 3 (2026-12-14, --synth-set explore):
    exploration noise (design §8b S1) on the model with the null entry:
    no noise (reference, same session), eps 0.3 and 1.0 with one draw per
    window, eps 0.3 with one draw per cell; noise decreasing to 0 at 80 % of
@@ -421,11 +427,46 @@ def eval_synth(net, data):
 SYNTH_SETS = {
     'v2': [('learned_scorer', dict(null_cell=False)),
            ('learned_scorer_null', dict(null_cell=True))],
+    'hier': [('null_flat', dict(null_cell=True)),
+             ('null_hier4', dict(null_cell=True, hier_block=4, hier_bound=1.0)),
+             ('null_hier4_b0.1', dict(null_cell=True, hier_block=4, hier_bound=0.1))],
     'explore': [('null_no_noise', dict(null_cell=True)),
                 ('null_eps0.3_window', dict(null_cell=True, perturb=0.3)),
                 ('null_eps1.0_window', dict(null_cell=True, perturb=1.0)),
                 ('null_eps0.3_cell', dict(null_cell=True, perturb=0.3, perturb_block=1))],
 }
+
+
+_BIG = {}
+
+
+@torch.no_grad()
+def time_select(net, kw, sizes, n_img=8):
+    """Selection time (ms, median) and share of blocks scored, with the
+    trained weights, on synthetic images of each size."""
+    out = {}
+    for S2 in sizes:
+        c = sup_conf(S2, **kw)
+        c.pad_value = [0.0, 0.0, 0.0]
+        n2 = build_model(c, device)
+        n2.load_state_dict(net.state_dict())
+        n2.eval()
+        if S2 not in _BIG:                      # same images for every model
+            rng = np.random.default_rng(7)
+            _BIG[S2] = [rgb(synth_image(rng, S2)[0]) for _ in range(n_img)]
+        imgs = _BIG[S2]
+        ms, share, wins = [], [], []
+        for x in imgs:
+            ms.append(timed(lambda: n2.select(x), 1, 3))
+            sel = n2.select(x)
+            share.append(sel.fine_share)
+            wins.append(len(sel.win_rc))
+        out[S2] = {'select_ms_median': float(np.median(ms)), 'fine_scored_share_mean': float(np.mean(share)),
+                   'windows_mean': float(np.mean(wins))}
+        print('  select', kw, S2, out[S2], flush=True)
+        del n2
+        reset()
+    return out
 
 
 def part_synth(n_tr, n_te, epochs, res, which='v2'):
@@ -446,6 +487,8 @@ def part_synth(n_tr, n_te, epochs, res, which='v2'):
         net, hist = train_synth(False, tr, te, epochs, **kw)
         ev = eval_synth(net, te)
         B[name] = {'test': ev, 'history': hist}
+        if which == 'hier':
+            B[name]['select_by_size'] = time_select(net, kw, (512, 1024) if len(te) < 100 else (512, 2048, 3584))
         print('B', name, ev, flush=True)
         del net
         reset()

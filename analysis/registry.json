@@ -124,5 +124,22 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-hier": {
+    "description": "design probe 4, version 5: coarse-to-fine selection with exact pruning (design \u00a73c) against flat selection, synthetic spots; selection time and blocks scored at 512, 2048, 3584 px",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_support.py",
+      "--part",
+      "synth",
+      "--synth-set",
+      "hier",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

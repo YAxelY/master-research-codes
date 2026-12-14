@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 torch = pytest.importorskip('torch')
+F = torch.nn.functional
 REPO = Path(__file__).resolve().parents[1]
 os.environ.setdefault('IPS_PRETRAINED', '0')
 os.environ.setdefault('IPS_WORK', str(Path(os.environ.get('TMPDIR', '/tmp')) / 'ips-test-work'))
@@ -631,3 +632,190 @@ def test_P18f_noise_brings_in_cells_outside_the_clean_support():
         net.select(image(i))
     log = net.pop_log()
     assert log['explored_share_mean'] == 0 and log['perturb_eps'] == 0
+
+
+# ---------------------------------------------------------------- P19: coarse-to-fine
+def _hier_net(seed=0, bound=1.0, **kw):
+    conf, net = small(seed=seed, hier_block=4, hier_bound=bound, tile_cells=4, **kw)
+    conf.n_epoch = 10
+    # random images averaged over 4 x 4 px are nearly flat, so an untrained
+    # coarse scorer scores every block alike; spread its scores (real images
+    # have structure at that scale)
+    with torch.no_grad():
+        net.coarse.out.weight.mul_(30.0)
+    return conf, net
+
+
+def _full_selection(net, x, zn=None, noise=None):
+    """Reference: sparsemax over the WHOLE fine map (every cell scored)."""
+    z = net.score_grid(x).double()
+    if noise is not None:
+        z = z + noise
+    v = z.flatten() if zn is None else torch.cat([z.flatten(), torch.tensor([zn], dtype=torch.float64)])
+    tau = sparsemax_tau(v)
+    return z, tau
+
+
+@pytest.mark.parametrize('bound', [0.02, 0.3, 3.0])
+def test_P19_pruned_search_gives_the_support_of_the_whole_map(bound):
+    """Exact pruning: support, threshold and weights equal those of sparsemax
+    over every fine cell, while fewer blocks are scored."""
+    scored = []
+    for seed in range(3):
+        _, net = _hier_net(seed=seed, bound=bound)
+        net.eval()
+        for i in range(6):
+            x = image(i)
+            sel = net.select(x)
+            z, tau = _full_selection(net, x)
+            assert abs(sel.tau - tau) < 1e-9
+            sup = np.stack(np.nonzero((z > tau).numpy()), 1)
+            assert np.array_equal(sel.rc, sup)
+            assert np.allclose(np.sort(sel.a), np.sort((z - tau).numpy()[sup[:, 0], sup[:, 1]]), atol=1e-9)
+            net.train()
+            net.select(x)
+            scored.append(net.pop_log()['fine_scored_share_mean'])
+            net.eval()
+    if bound <= 0.3:
+        assert min(scored) < 1.0          # the pruning skips blocks
+
+
+def test_P19b_pruning_exact_with_null_and_noise():
+    _, net = _hier_net(seed=1, bound=0.2, null_cell=True, perturb=0.5, perturb_block=1)
+    net.train()
+    for i in range(16):                   # nu starts (whole map while it does)
+        net.select(image(60 + i))
+    for i in range(6):
+        net.reseed(i)
+        sel = net.select(image(i))
+        assert sel.noise is not None
+        z, tau = _full_selection(net, image(i), zn=float(net.nu) + sel.null_noise, noise=sel.noise)
+        assert abs(sel.tau - tau) < 1e-9
+        assert np.array_equal(sel.rc, np.stack(np.nonzero((z > tau).numpy()), 1))
+        assert abs(sel.a_null - max(float(net.nu) + sel.null_noise - tau, 0.0)) < 1e-9
+
+
+def test_P19c_fine_term_is_bounded():
+    _, net = _hier_net(bound=0.5)
+    x = image(3)
+    with torch.no_grad():
+        z = net.score_grid(x)
+        c = net.coarse_grid(x)
+    beta = float(net.log_beta.exp())
+    ce = c.repeat_interleave(4, 0).repeat_interleave(4, 1)
+    assert float((z - beta * ce).abs().max()) <= beta * 0.5 + 1e-9
+    # crops give the same coarse scores as the tiled grid
+    blocks = [(0, 0), (1, 3), (3, 2)]
+    with torch.no_grad():
+        got = net.coarse_at(x, blocks)
+    assert torch.allclose(got, torch.stack([c[r, cc] for r, cc in blocks]), atol=1e-10)
+
+
+def test_P19d_weights_and_gradient_equal_sparsemax_over_the_whole_map():
+    _, net = _hier_net(bound=0.3)
+    net.train()
+    # support over at least two blocks: a coarse score common to the whole
+    # support is a common shift, to which sparsemax is blind (zero gradient)
+    x = next(x for x in (image(i) for i in range(60))
+             if len(np.unique(net.select(x).rc // 4, axis=0)) > 1)
+    net.pop_log()
+    sel = net.select(x)
+    v = torch.randn(len(sel.A), dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    net.zero_grad(set_to_none=True)
+    A, _ = net.weights(x, sel)
+    assert torch.allclose(A.detach(), torch.as_tensor(sel.A), atol=1e-10)
+    (A * v).sum().backward()
+    got = _grads(net)
+    net.zero_grad(set_to_none=True)
+    z = net.scores(x, 0, net.G, 0, net.G)
+    a = sparsemax(z.flatten()).view(net.G, net.G)
+    Ar = torch.zeros(len(sel.A), dtype=a.dtype).index_add(
+        0, torch.as_tensor(sel.cell_win), a[sel.rc[:, 0], sel.rc[:, 1]])
+    (Ar * v).sum().backward()
+    ref = _grads(net)
+    for n in ('scorer.stem.weight', 'scorer.out.bias', 'coarse.stem.weight', 'coarse.out.bias', 'log_beta'):
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    assert float(ref['coarse.out.bias'].abs()) > 0 or float(ref['coarse.stem.weight'].abs().sum()) > 0
+
+
+def test_P19e_two_pass_gradient_equals_whole_graph():
+    conf, net = _hier_net(bound=0.3, enc_chunk=2)
+    net.train()
+    crit = IPSLoss(conf.eps)
+    imgs = torch.stack([image(i) for i in range(3)])
+    lab = torch.tensor([0, 2, 4])
+    sels = [net.select(x) for x in imgs]
+    net.zero_grad(set_to_none=True)
+    logits = torch.stack([net.forward_one(x, s) for x, s in zip(imgs, sels)])
+    crit(logits, lab).backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    lg2, _ = net.step(imgs, lab, crit, train=True)
+    got = _grads(net)
+    assert torch.allclose(lg2, logits.detach(), atol=1e-12)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+@pytest.mark.parametrize('sign', [1.0, -1.0])
+def test_P19f_pruning_exact_when_cells_reach_the_bound(sign):
+    """Adversary: fine term at its maximum (tanh = 1) in every cell, or a mix
+    of maximum and minimum, so cells sit exactly at their block's bound; a
+    bound used for pruning that is any smaller misses support cells."""
+    n_blocks = []
+    for seed in range(4):
+        _, net = _hier_net(seed=seed, bound=0.5)
+        with torch.no_grad():
+            net.coarse.out.weight.zero_()         # every block alike: the support
+            # spans many blocks, so the bound decides where the search stops
+            net.scorer.out.weight.mul_(0.0 if sign > 0 else 200.0)
+            net.scorer.out.bias.fill_(50.0 if sign > 0 else 0.0)
+        net.eval()
+        for i in range(4):
+            x = image(i)
+            sel = net.select(x)
+            n_blocks.append(len(np.unique(sel.rc // 4, axis=0)))
+            z, tau = _full_selection(net, x)
+            assert abs(sel.tau - tau) < 1e-9
+            assert np.array_equal(sel.rc, np.stack(np.nonzero((z > tau).numpy()), 1))
+    assert max(n_blocks) > 1
+
+
+class _ReadScores(torch.nn.Module):
+    """Stub fine scorer: the raw score of a cell is the mean of channel 0
+    over the cell (the halo is cropped away), so a test writes the scores
+    it wants into the image."""
+    def __init__(self, halo, cell):
+        super().__init__()
+        self.halo_px, self.cell = halo, cell
+
+    def forward(self, x):
+        h = self.halo_px
+        return F.avg_pool2d(x[:, :1, h:x.shape[2] - h, h:x.shape[3] - h], self.cell)[:, 0]
+
+
+@pytest.mark.parametrize('z_b', [3.0, 0.01])
+def test_P19g_search_against_cells_at_their_bounds(z_b):
+    """Block A: 16 cells at their LOWER bound (they set tau of the lower
+    bounds); block b: one cell at its UPPER bound, just inside the support
+    (z_b = 3: alone in it; z_b = 0.01: barely in). A lower bound taken too
+    high, or an upper bound too low, prunes block b (mutation checks)."""
+    _, net = _hier_net(bound=1.0)
+    net.eval()
+    beta, Bd, G, q, cs = float(net.log_beta.exp()), 1.0, net.G, 4, net.cell
+    net.scorer = _ReadScores(net.scorer.halo_px, cs)
+    c = torch.full((4, 4), -10.0, dtype=torch.float64)
+    raw = torch.full((G, G), -50.0, dtype=torch.float64)      # tanh = -1: cells at lb
+    c[0, 0] = Bd                                              # block A: z = 0
+    c[0, 1] = z_b / beta - Bd                                 # block b: ub = z_b
+    raw[1, 5] = 50.0                                          # its cell at ub
+    x = raw.repeat_interleave(cs, 0).repeat_interleave(cs, 1).expand(3, -1, -1).clone()
+    z, share = net.search(x, c, None, None)
+    ce = c.repeat_interleave(q, 0).repeat_interleave(q, 1)
+    zt = beta * (ce + Bd * torch.tanh(raw))
+    tau = sparsemax_tau(zt.flatten())
+    assert float(zt[1, 5]) > tau                              # the cell of b is in the support
+    got = z.double()
+    sup_got = torch.isfinite(got) & (got > sparsemax_tau(got[torch.isfinite(got)]))
+    assert torch.equal(sup_got, zt > tau)
+    assert share < 1.0                                        # and other blocks were skipped
