@@ -440,6 +440,11 @@ SYNTH_SETS = {
                 ('null_eps0.3_window', dict(null_cell=True, perturb=0.3)),
                 ('null_eps1.0_window', dict(null_cell=True, perturb=1.0)),
                 ('null_eps0.3_cell', dict(null_cell=True, perturb=0.3, perturb_block=1))],
+    # amendment §3e: weights on {a >= 0, sum <= 1}; the null model as reference
+    'floor': [('null_flat', dict(null_cell=True)),
+              ('floor', dict(floor=True)),
+              ('floor_eps0.3', dict(floor=True, perturb=0.3)),
+              ('floor_hier4', dict(floor=True, hier_block=4, hier_bound=1.0))],
 }
 
 
@@ -493,7 +498,7 @@ def part_synth(n_tr, n_te, epochs, res, which='v2'):
         net, hist = train_synth(False, tr, te, epochs, **kw)
         ev = eval_synth(net, te)
         B[name] = {'test': ev, 'history': hist}
-        if which == 'hier':
+        if which in ('hier', 'floor'):
             B[name]['select_by_size'] = time_select(net, kw, (512, 1024) if len(te) < 100 else (512, 2048, 3584))
         print('B', name, ev, flush=True)
         del net

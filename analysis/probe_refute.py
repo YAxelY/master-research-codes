@@ -130,9 +130,13 @@ def n_class_of(task):
 
 
 # ------------------------------------------------------------------ models
-def build(kind, n_class):
+SUP_VARIANTS = {'sup': dict(null_cell=True),            # null entry (§3a, §3d)
+                'sup_floor': dict(floor=True)}            # floor (§3e)
+
+
+def build(kind, n_class, variant='sup'):
     if kind == 'sup':
-        c = sup_conf(S, null_cell=True)
+        c = sup_conf(S, **SUP_VARIANTS[variant])
     else:
         c = copy.deepcopy(make_conf('ddr_ips66_orig', 42))
         c.img_size, c.scales = S, [64]
@@ -164,10 +168,10 @@ def ips_batch(net, imgs, lab, crit, train):
     return logits.detach(), loss.detach()
 
 
-def train_eval(kind, task, tr, te, epochs, seed=0, log=print):
+def train_eval(kind, task, tr, te, epochs, seed=0, log=print, variant='sup'):
     set_seed(seed)
     nc = n_class_of(task)
-    conf, net = build(kind, nc)
+    conf, net = build(kind, nc, variant)
     if kind == 'sup':
         conf.n_epoch = epochs
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.1)
@@ -247,6 +251,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
     ap.add_argument('--tasks', default=','.join(TASKS))
+    ap.add_argument('--models', default='sup,ips_orig',
+                    help="among " + ', '.join(list(SUP_VARIANTS) + ['ips_orig']))
     ap.add_argument('--smoke', action='store_true', help="CPU test: tiny sizes")
     a = ap.parse_args()
     out = Path(a.out)
@@ -256,13 +262,16 @@ def main():
     n_tr, n_te, epochs = (16, 16, 1) if a.smoke else (2000, 500, 12)
     res = {'gpu': torch.cuda.get_device_name(0) if CUDA else 'cpu', 'torch': torch.__version__,
            'smoke': a.smoke, 'n_train': n_tr, 'n_test': n_te, 'epochs': epochs, 'tasks': {}}
-    for t_i, task in enumerate(a.tasks.split(',')):
-        rng = np.random.default_rng(100 + t_i)
+    for task in a.tasks.split(','):
+        # data seeded by the task's place in TASKS: the same images whatever
+        # subset of tasks or models is run
+        rng = np.random.default_rng(100 + TASKS.index(task))
         data = [task_image(rng, task) for _ in range(n_tr + n_te)]
         tr, te = data[:n_tr], data[n_tr:]
         res['tasks'][task] = {}
-        for kind in ('sup', 'ips_orig'):
-            ev, hist = train_eval('sup' if kind == 'sup' else 'ips', task, tr, te, epochs)
+        for kind in a.models.split(','):
+            ev, hist = train_eval('ips' if kind == 'ips_orig' else 'sup', task, tr, te, epochs,
+                                  variant=kind if kind != 'ips_orig' else 'sup')
             res['tasks'][task][kind] = {'test': ev, 'history': hist}
             print('R', task, kind, {k: v for k, v in ev.items() if k != 'confusion'}, flush=True)
             (out / 'summary.json').write_text(json.dumps(res, indent=1))

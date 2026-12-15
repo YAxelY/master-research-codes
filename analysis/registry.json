@@ -141,5 +141,37 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-floor": {
+    "description": "design probe 4, version 6: floor (design \u00a73e): weights projected on {a >= 0, sum <= 1}, against the null-entry model; with noise and with coarse-to-fine pruning; synthetic spots; selection time at 512, 2048, 3584 px",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_support.py",
+      "--part",
+      "synth",
+      "--synth-set",
+      "floor",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
+  },
+  "probe-refute-floor": {
+    "description": "design probe 5, version 2: falsification suite with the floor model (design \u00a73e); same images as probe-refute, IPS not rerun",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_refute.py",
+      "--models",
+      "sup_floor",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

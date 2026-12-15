@@ -660,6 +660,8 @@ def _hier_net(seed=0, bound=1.0, **kw):
     # have structure at that scale)
     with torch.no_grad():
         net.coarse.out.weight.mul_(30.0)
+    if getattr(net, 'floor', False):
+        net.floor_ready.fill_(True)
     return conf, net
 
 
@@ -836,3 +838,278 @@ def test_P19g_search_against_cells_at_their_bounds(z_b):
     sup_got = torch.isfinite(got) & (got > sparsemax_tau(got[torch.isfinite(got)]))
     assert torch.equal(sup_got, zt > tau)
     assert share < 1.0                                        # and other blocks were skipped
+
+
+# ------------------------------------------- P20: floor (amendment §3e)
+def _project_subsimplex(z):
+    """Euclidean projection on {a >= 0, sum a <= 1}, by its definition: the
+    positive part if it sums to at most 1, else the simplex projection."""
+    p = z.clamp(min=0)
+    return p if float(p.sum()) <= 1 else _project_simplex(z)
+
+
+def _floor_net(seed=0, top=None, x=None, **kw):
+    """A small model with the floor. top: move every score (scorer bias) so
+    that the top cell of image x scores `top` (-1: nothing above the floor;
+    0.3: a few cells above it, total below 1; 5: total above 1)."""
+    conf, net = small(seed=seed, floor=True, **kw)
+    conf.n_epoch = 10
+    net.floor_ready.fill_(True)                  # no data-dependent start (P20k)
+    if top is not None:
+        with torch.no_grad():
+            zmax = float(net.score_grid(x).max())
+            net.scorer.out.bias.add_((top - zmax) / float(net.log_beta.exp()))
+    return conf, net
+
+
+def _whole_floor(net, x):
+    z = net.score_grid(x).double()
+    return z, max(sparsemax_tau(z.flatten()), 0.0)
+
+
+def test_P20_floor_rejects_the_null_entry():
+    with pytest.raises(ValueError):
+        small(floor=True, null_cell=True)
+
+
+@pytest.mark.parametrize('top', [-1.0, 0.05, 0.3, 0.9, 5.0])
+def test_P20a_weights_are_the_projection_on_the_sub_simplex(top):
+    """Selection weights = projection of the whole map on {a >= 0, sum <= 1},
+    whichever side of the floor the scores fall."""
+    for seed in range(3):
+        x = image(seed)
+        _, net = _floor_net(seed=seed, top=top, x=x)
+        net.eval()
+        sel = net.select(x)
+        if top < 0:
+            assert len(sel.rc) == 0
+        elif top <= 0.3:
+            assert sel.tau_const and len(sel.rc) and sel.mass < 1
+        z, tau = _whole_floor(net, x)
+        ref = _project_subsimplex(z.flatten()).view(net.G, net.G)
+        got = torch.zeros_like(ref)
+        got[sel.rc[:, 0], sel.rc[:, 1]] = torch.as_tensor(sel.a)
+        assert torch.allclose(got, ref, atol=1e-10)
+        assert float(ref.sum()) <= 1 + 1e-10
+        A, _ = net.weights(x, sel)
+        assert torch.allclose(A.detach(), torch.as_tensor(sel.A), atol=1e-10)
+
+
+def test_P20b_nothing_above_the_floor_encodes_nothing():
+    """All scores below 0: no window, logits = b, stopping encodes none."""
+    x = image(1)
+    _, net = _floor_net(top=-1.0, x=x)
+    net.eval()
+    with torch.no_grad():
+        net.b.copy_(torch.arange(5, dtype=torch.float64))
+    sel = net.select(x)
+    assert len(sel.win_rc) == 0 and sel.mass == 0.0
+    assert torch.equal(net.forward_one(x, sel).detach(), net.b.detach())
+    c, done = net.predict_fast(x)
+    assert (c, done) == (4, 0)
+
+
+def test_P20c_floor_changes_nothing_when_scores_are_high():
+    """Scores whose positive part sums above 1: same as plain sparsemax."""
+    x = image(2)
+    _, b = _floor_net(seed=2, top=5.0, x=x)
+    _, a = small(seed=2)
+    a.load_state_dict(b.state_dict(), strict=False)
+    a.eval(), b.eval()
+    sa, sb = a.select(x), b.select(x)
+    assert np.array_equal(sa.rc, sb.rc) and abs(sa.tau - sb.tau) < 1e-12
+    assert not sb.tau_const and abs(sb.mass - 1) < 1e-10
+
+
+def test_P20d_probe_window_in_training():
+    """Training, all scores below 0: one window, weight 0, the logits are b,
+    and the scorer still gets a gradient through it."""
+    x = image(3)
+    conf, net = _floor_net(top=-1.0, x=x)
+    net.train()
+    crit = IPSLoss(conf.eps)
+    sel = net.select(x)
+    assert sel.probe and len(sel.win_rc) == 1 and len(sel.rc) == 1
+    z = net.score_grid(x)
+    assert tuple(sel.rc[0]) == tuple(np.unravel_index(int(z.flatten().argmax()), z.shape))
+    assert abs(float(sel.A.sum())) < 1e-12
+    net.zero_grad(set_to_none=True)
+    out = net.forward_one(x, sel)
+    assert torch.allclose(out.detach(), net.b.detach(), atol=1e-10)
+    crit(out.unsqueeze(0), torch.tensor([3])).backward()
+    assert float(net.scorer.out.weight.grad.abs().sum()) > 0
+    net.eval()
+    assert len(net.select(x).win_rc) == 0                # none in evaluation
+
+
+@pytest.mark.parametrize('top', [-1.0, 0.3, 5.0])
+def test_P20e_two_pass_gradient_equals_whole_graph(top):
+    imgs = torch.stack([image(i) for i in range(3)])
+    conf, net = _floor_net(top=top, x=imgs[0], enc_chunk=2)
+    net.train()
+    crit = IPSLoss(conf.eps)
+    lab = torch.tensor([0, 2, 4])
+    net.zero_grad(set_to_none=True)
+    sels = [net.select(x) for x in imgs]
+    logits = torch.stack([net.forward_one(x, s) for x, s in zip(imgs, sels)])
+    crit(logits, lab).backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    lg2, _ = net.step(imgs, lab, crit, train=True)
+    got = _grads(net)
+    assert torch.allclose(lg2, logits.detach(), atol=1e-12)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    assert float(ref['scorer.out.weight'].abs().sum()) > 0
+
+
+@pytest.mark.parametrize('top', [0.05, 0.4])
+def test_P20f_gradient_equals_the_projection_over_the_whole_map(top):
+    """Below the floor's switch (tau = 0) the Jacobian is the identity on the
+    support: the window-crop gradient equals autograd through the projection
+    of the whole map (tau held at 0)."""
+    x = image(4)
+    _, net = _floor_net(top=top, x=x)
+    net.train()
+    sel = net.select(x)
+    assert sel.tau_const and not sel.probe and len(sel.rc)
+    v = torch.randn(len(sel.A), dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    net.zero_grad(set_to_none=True)
+    (net.weights(x, sel)[0] * v).sum().backward()
+    got = _grads(net)
+    net.zero_grad(set_to_none=True)
+    z = net.scores(x, 0, net.G, 0, net.G)
+    a = z.clamp(min=0)
+    A = torch.zeros(len(sel.A), dtype=a.dtype).index_add(
+        0, torch.as_tensor(sel.cell_win), a[sel.rc[:, 0], sel.rc[:, 1]])
+    (A * v).sum().backward()
+    ref = _grads(net)
+    for n in ('scorer.stem.weight', 'scorer.out.weight', 'scorer.out.bias', 'log_beta'):
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+def test_P20g_stopping_with_floor_never_changes_the_prediction():
+    """The bound uses the remaining mass (< 1 under the floor)."""
+    for top in (0.1, 0.5, 2.0):
+        for seed in range(3):
+            for i in range(3):
+                x = image(10 * seed + i)
+                _, net = _floor_net(seed=seed, top=top, x=x)
+                net.eval()
+                full = int(net.forward_one(x).argmax())
+                c, done = net.predict_fast(x)
+                assert c == full
+
+
+def _hier_full(net, x):
+    """Every fine cell's hier score (reference, no pruning)."""
+    c = net.coarse_grid(x).double().repeat_interleave(4, 0).repeat_interleave(4, 1)
+    raw = torch.cat([torch.cat([net.fine_raw_blocks(x, [(r, cc)])[0] for cc in range(net.Gc)], 1)
+                     for r in range(net.Gc)], 0).double().detach()
+    return float(net.log_beta.exp()) * (c + net.hier_bound * torch.tanh(raw))
+
+
+@pytest.mark.parametrize('top', [-1.0, 0.1, 0.5, 5.0])
+def test_P20h_pruned_search_with_floor_is_exact(top):
+    """hier + floor: support and threshold equal the projection over every
+    fine cell; blocks bounded at or below 0 are skipped."""
+    shares = []
+    for seed in range(2):
+        for i in range(3):
+            x = image(i)
+            conf, net = _hier_net(seed=seed, bound=0.3, floor=True)
+            with torch.no_grad():
+                zmax = float(_hier_full(net, x).max())
+                net.coarse.out.bias.add_((top - zmax) / float(net.log_beta.exp()))
+            net.eval()
+            sel = net.select(x)
+            zt = _hier_full(net, x)
+            assert abs(float(zt.max()) - top) < 1e-6
+            tau = max(sparsemax_tau(zt.flatten()), 0.0)
+            sup = np.stack(np.nonzero((zt > tau).numpy()), 1)
+            assert np.array_equal(sel.rc.reshape(-1, 2), sup)
+            if len(sup):
+                assert abs(sel.tau - tau) < 1e-9
+            net.train()
+            net.select(x)
+            shares.append(net.pop_log()['fine_scored_share_mean'])
+    if top <= 0.5:
+        assert max(shares) < 1.0              # the floor prunes blocks
+
+
+def test_P20i_hier_probe_in_training_when_everything_is_pruned():
+    conf, net = _hier_net(bound=0.3, floor=True)
+    with torch.no_grad():
+        net.coarse.out.bias.add_(-1e4)
+    net.train()
+    sel = net.select(image(0))
+    assert sel.probe and len(sel.win_rc) == 1
+    assert net.pop_log()['fine_scored_share_mean'] < 1.0
+
+
+@pytest.mark.parametrize('z_b', [1e-3, 0.05, 0.6])
+def test_P20j_floor_search_against_a_cell_just_above_zero(z_b):
+    """One cell at its block's UPPER bound z_b > 0, every other cell far
+    below 0: the floor puts tau at 0, the cell is in the support, and the
+    search must score its block (a floor above 0 in the pruning, or an upper
+    bound too low, prunes it: mutation check)."""
+    _, net = _hier_net(bound=1.0, floor=True)
+    net.eval()
+    beta, Bd, G, q, cs = float(net.log_beta.exp()), 1.0, net.G, 4, net.cell
+    net.scorer = _ReadScores(net.scorer.halo_px, cs)
+    c = torch.full((4, 4), -10.0, dtype=torch.float64)
+    raw = torch.full((G, G), -50.0, dtype=torch.float64)
+    c[2, 1] = z_b / beta - Bd                                 # block b: ub = z_b
+    raw[9, 6] = 50.0                                          # its cell at ub
+    x = raw.repeat_interleave(cs, 0).repeat_interleave(cs, 1).expand(3, -1, -1).clone()
+    z, share = net.search(x, c, None, None)
+    assert torch.isfinite(z[9, 6]) and abs(float(z[9, 6]) - z_b) < 1e-9
+    assert share < 1.0
+    zt = beta * (c.repeat_interleave(q, 0).repeat_interleave(q, 1) + Bd * torch.tanh(raw))
+    assert max(sparsemax_tau(zt.flatten()), 0.0) == 0.0 and float(zt.max()) == pytest.approx(z_b)
+
+
+@pytest.mark.parametrize('hier', [0, 4])
+def test_P20k_floor_starts_at_the_sparsemax_threshold(hier):
+    """The first training images shift the scores so that 0 is their median
+    sparsemax threshold: on one image seen NU_INIT times, the floor model
+    then has exactly the support of plain sparsemax."""
+    from ips_suite.models.support import NU_INIT
+    kw = dict(hier_block=4, hier_bound=1.0, tile_cells=4) if hier else {}
+    _, net = small(floor=True, floor_from=0.0, **kw)
+    x = image(5)
+    net.train()
+    for _ in range(NU_INIT):
+        net.select(x)
+    assert bool(net.floor_ready)
+    z = net.score_grid(x).double()
+    assert abs(sparsemax_tau(z.flatten())) < 1e-9
+    net.eval()
+    sel = net.select(x)
+    assert np.array_equal(sel.rc, np.stack(np.nonzero((z > 0).numpy()), 1))
+    assert abs(sel.mass - 1) < 1e-9
+    b0 = (net.coarse if hier else net.scorer).out.bias.clone()
+    net.train()
+    net.select(x)                                 # the start is over: nothing moves
+    assert torch.equal((net.coarse if hier else net.scorer).out.bias, b0)
+
+
+def test_P20l_plain_sparsemax_until_floor_from():
+    """Before floor_from x n_epoch the floor model is plain sparsemax (same
+    support, nothing shifted); the start begins at that epoch."""
+    conf, net = small(floor=True, floor_from=0.5)
+    conf.n_epoch = 10
+    _, ref = small()
+    ref.load_state_dict(net.state_dict(), strict=False)
+    x = image(6)
+    net.train(), ref.train()
+    b0 = net.scorer.out.bias.clone()
+    for ep in (0, 4):
+        net.set_epoch(ep)
+        s, r = net.select(x), ref.select(x)
+        assert np.array_equal(s.rc, r.rc) and abs(s.tau - r.tau) < 1e-12
+        assert not s.tau_const and not s.probe
+    assert torch.equal(net.scorer.out.bias, b0) and not bool(net.floor_ready)
+    net.set_epoch(5)
+    net.select(x)
+    assert not torch.equal(net.scorer.out.bias, b0)          # the start has begun

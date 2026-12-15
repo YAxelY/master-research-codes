@@ -79,6 +79,33 @@ gradient (an absorbing state). With it, a_null <= a_top: the top cell always
 keeps weight; an image with nothing to find encodes at least one window in
 training, while the exact stopping rule can still decide with none.
 
+Option floor (amendment §3e, 2026-12-15): the weights are the Euclidean
+projection of the scores on {a >= 0, sum a <= 1} instead of the simplex
+(the positive part of the projection on the l1 ball, Duchi et al., ICML
+2008): tau = max(tau_sparsemax, 0). When the cells above 0 hold less than a
+total of 1, tau = 0 and a_p = z_p on them; when no cell scores above 0, no
+window is encoded and the logits are b. Why: sparsemax always hands out a
+total weight of 1, so the flatter the scores (an image where nothing stands
+out) the MORE cells share it, and the more windows are encoded (probes of
+2026-12-14/15: images with no spot encoded about 60 windows, those with 4
+spots about 11). With the floor, the score has an absolute meaning (above 0:
+worth reading), and an image with nothing to find costs the scorer only.
+In training an image with no cell above 0 keeps its top cell as a window of
+weight exactly 0 (a probe): the logits are unchanged, but the scorer gets
+the gradient g . f_w through it, so a missed lesion can still be learned
+(without it, an image below the floor gives no gradient: an absorbing state
+like that of the null entry, §3d). Replaces the null entry (not combined).
+Until floor_from x n_epoch (default 0.2, the warm-up) the model is plain
+sparsemax; then the first NU_INIT training images shift the scores so that
+0 is their median sparsemax threshold, and the floor applies from then on.
+Why: at the start the window evidence is noise, so the loss prefers no
+evidence (logits = b) and, scores being scaled by beta, a few steps put
+every cell below 0; the probe window has weight 0, so the encoder then gets
+no gradient and never learns (CPU smoke run of 2026-12-15: 25 windows in
+epoch 1, only the probe from epoch 2).
+With hier_block, the pruning uses max(tau_lb, 0): every block whose bound is
+at or below 0 is skipped, still exactly.
+
 Crops: the scorer and the encoder read only crops of the image, each padded
 on its own, so the image can stay on the CPU and is never copied whole.
 
@@ -305,6 +332,19 @@ class SupportNet(nn.Module):
             self.coarse = Scorer(conf.n_chan_in, int(conf.get('scorer_width', 32)),
                                  int(conf.get('scorer_depth', 6)), self.cell)
 
+        # weights projected on {a >= 0, sum a <= 1} (option floor, §3e)
+        self.floor = bool(conf.get('floor', False))
+        if self.floor and self.null_cell:
+            raise ValueError("floor replaces the null entry: set one of the two")
+        if self.floor:
+            # data-dependent start: the scores are shifted so that 0 is the
+            # median sparsemax threshold of the first training images
+            self.register_buffer('floor_ready', torch.zeros((), dtype=torch.bool))
+            self._fl_tau, self._fl_shift = [], 0.0
+            # plain sparsemax until this share of the epochs (the warm-up):
+            # the window evidence is learned first (see the module text)
+            self.floor_from = float(conf.get('floor_from', 0.2))
+
         # what the evaluation code expects of a patch model
         self.M = self.max_windows or 64                # windows kept in the saved predictions
         self.M_bag = self.M
@@ -328,6 +368,11 @@ class SupportNet(nn.Module):
 
     def set_epoch(self, ep):
         self._epoch = int(ep)
+
+    @property
+    def floor_on(self):
+        """The floor applies once its start is done (§3e)."""
+        return self.floor and bool(self.floor_ready)
 
     def perturb_eps(self):
         """eps of the exploration noise at the current epoch (0 in evaluation)."""
@@ -361,6 +406,8 @@ class SupportNet(nn.Module):
                 'explored_share_mean': float(a['explored'].mean()),
                 'perturb_eps': float(a['eps'].mean()),
                 'fine_scored_share_mean': float(a['blocks'].mean()),
+                'probe_images': int(a['probe'].sum()),
+                'mass_mean': float(a['mass'].mean()),
                 'n_images': len(L),
                 'beta': float(self.log_beta.exp())}
 
@@ -442,8 +489,15 @@ class SupportNet(nn.Module):
             lb, ub = lb + noise, ub + noise
         v = lb.flatten() if zn is None else torch.cat([lb.flatten(), torch.tensor([float(zn)], dtype=torch.float64)])
         tau_lb = sparsemax_tau(v)
+        if self.floor_on:
+            tau_lb = max(tau_lb, 0.0)               # the true tau is >= 0 too
         cand = (ub > tau_lb)                        # cells that may enter (by block bound)
-        cand = cand.view(Gc, q, Gc, q).any(3).any(1).repeat_interleave(q, 0).repeat_interleave(q, 1)
+        cand = cand.view(Gc, q, Gc, q).any(3).any(1)
+        if self.floor_on and self.training and not bool(cand.any()):
+            # the probe window needs the top cell: score the block of largest bound
+            bub = ub.view(Gc, q, Gc, q).amax(dim=(1, 3))
+            cand.view(-1)[int(bub.flatten().argmax())] = True
+        cand = cand.repeat_interleave(q, 0).repeat_interleave(q, 1)
         z = torch.full((G, G), float('-inf'), dtype=torch.float64)
         n = 0
         cs, h = self.cell, self.scorer.halo_px
@@ -481,9 +535,14 @@ class SupportNet(nn.Module):
     def select(self, img):
         """Support, regions and windows of one image (no gradient)."""
         nu_init = self.null_cell and self.training and not bool(self.nu_ready)
+        fl_init = (self.floor and self.training and not bool(self.floor_ready)
+                   and self._epoch >= self.floor_from * float(self.conf.n_epoch))
+        # whole fine map: always without hier; with hier only while nu or the floor starts
+        z = self.score_grid(img) if (not self.hier or nu_init or fl_init) else None
+        if fl_init:
+            self._floor_start(z)
+            z = self.score_grid(img)
         c = self.coarse_grid(img) if self.hier else None
-        # whole fine map: always without hier; with hier only while nu starts
-        z = self.score_grid(img) if (not self.hier or nu_init) else None
         zn = None
         if self.null_cell:
             if nu_init:
@@ -527,8 +586,18 @@ class SupportNet(nn.Module):
             # every image (an absorbing state, probe-hier 2026-12-14)
             zn = min(zn, float(zf.max()))
         zall = zf if zn is None else torch.cat([zf, zf.new_tensor([zn])])
-        tau = sparsemax_tau(zall)
+        tau = sparsemax_tau(zall) if zall.numel() else 0.0
+        tau_const = False               # True: tau held constant in the gradient (floor, probe)
+        if self.floor_on and tau <= 0.0:
+            tau, tau_const = 0.0, True
         sup = (z > tau).cpu().numpy()
+        probe = False
+        if self.floor_on and self.training and not sup.any() and zf.numel():
+            # no cell above 0: the top cell becomes a window of weight 0 (§3e)
+            zz = torch.where(torch.isfinite(z), z, torch.full_like(z, float('-inf')))
+            i = int(zz.flatten().argmax())
+            sup.flat[i] = True
+            tau, tau_const, probe = float(zz.flatten()[i]), True, True
         lab, n_reg = components(sup)
         rc = np.stack(np.nonzero(sup), 1)
         region = lab[sup]
@@ -549,12 +618,15 @@ class SupportNet(nn.Module):
                 zn = min(zn_raw, float(zc.max()))       # cap by the top kept cell
             rest = torch.as_tensor(zc if zn is None else np.append(zc, zn))
             tau = sparsemax_tau(rest)           # sparsemax over the kept cells (and the null)
+            if self.floor_on and not probe:
+                tau_const = tau <= 0.0
+                tau = max(tau, 0.0)
             capped = True
         a = zc - tau
         a_null = max(zn - tau, 0.0) if zn is not None else 0.0
         cell_noise = (noise[torch.as_tensor(rc[:, 0]), torch.as_tensor(rc[:, 1])].numpy()
                       if noise is not None else np.zeros(len(rc)))
-        A = np.bincount(cell_win, weights=a, minlength=len(win_rc))
+        A = np.bincount(cell_win, weights=a, minlength=len(win_rc)).astype(np.float64)
         order = np.argsort(-A, kind='stable')           # heaviest window first
         inv = np.empty_like(order)
         inv[order] = np.arange(len(order))
@@ -563,14 +635,30 @@ class SupportNet(nn.Module):
                               A=A[order], n_regions=int(len(np.unique(region))),
                               n_regions_before_cap=int(n_reg), capped=capped,
                               a_null=float(a_null), cell_noise=cell_noise,
-                              null_noise=float(n_null), noise=noise, fine_share=blocks)
+                              null_noise=float(n_null), noise=noise, fine_share=blocks,
+                              tau_const=bool(tau_const), probe=probe, mass=float(A.sum()))
         if self.training:
             explored = float((~clean[rc[:, 0], rc[:, 1]]).mean()) if clean is not None and len(rc) else 0.0
             self._log.append({'cells': len(rc), 'regions': sel.n_regions,
                               'windows': len(sel.win_rc), 'capped': float(capped),
                               'null': float(a_null), 'explored': explored, 'eps': eps,
-                              'blocks': blocks})
+                              'blocks': blocks, 'probe': float(probe), 'mass': float(A.sum())})
         return sel
+
+    @torch.no_grad()
+    def _floor_start(self, z):
+        """Shift every score (the output bias of the scorer, or of the coarse
+        scorer with hier) so that 0 is the median, over the first NU_INIT
+        training images, of the sparsemax threshold: the model starts with
+        the support plain sparsemax would give (§3e)."""
+        self._fl_tau.append(sparsemax_tau(z.flatten()) - self._fl_shift)   # in unshifted units
+        total = -float(np.median(self._fl_tau))
+        delta = total - self._fl_shift
+        out = self.coarse.out if self.hier else self.scorer.out
+        out.bias.add_(delta / float(self.log_beta.exp()))
+        self._fl_shift = total
+        if len(self._fl_tau) >= NU_INIT:
+            self.floor_ready.fill_(True)
 
     def weights(self, img, sel):
         """Window weights A_w (W,) and the null weight (scalar), differentiable
@@ -605,7 +693,10 @@ class SupportNet(nn.Module):
             if self.null_cap:
                 nu = torch.minimum(nu, zs.max())
             zsum, n = zsum + nu, n + 1
-        tau = (zsum - 1) / n
+        if getattr(sel, 'tau_const', False):
+            tau = zs.new_tensor(sel.tau)                # floor or probe (§3e): a constant
+        else:
+            tau = (zsum - 1) / n
         a = zs - tau
         A = torch.zeros(len(sel.win_rc), device=self.device, dtype=a.dtype).index_add(0, wi, a)
         a_null = (nu - tau) if null_in else torch.zeros((), device=self.device, dtype=dt)
@@ -704,7 +795,7 @@ class SupportNet(nn.Module):
         if null_part is not None:
             part += null_part.detach().double().cpu()
         for j in range(len(A)):
-            if self._decided(part, 1 - a_null - float(A[:j].sum())):
+            if self._decided(part, float(A[j:].sum())):
                 return j
             part += A[j] * f[j]
         return len(A)
@@ -718,7 +809,7 @@ class SupportNet(nn.Module):
         A = torch.as_tensor(sel.A, dtype=torch.float64)
         part = self.b.detach().double().cpu().clone() + self._null_part(sel, torch.float64).cpu()
         done = 0
-        while done < len(A) and not self._decided(part, 1 - sel.a_null - float(A[:done].sum())):
+        while done < len(A) and not self._decided(part, float(A[done:].sum())):
             f = self.evidence(img, sel.win_rc[done:done + self.enc_chunk])
             n = f.shape[0]
             part += (A[done:done + n].unsqueeze(1) * f.double().cpu()).sum(0)
