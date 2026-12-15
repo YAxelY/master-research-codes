@@ -72,6 +72,13 @@ bound is itself a lower bound of the true threshold; the fine scorer runs
 on the tiles holding a block whose upper bound exceeds it.)
 The noise level of the option perturb is then set from the coarse scores.
 
+Null cap (amendment §3d, 2026-12-14): the null entry's score is
+min(nu, top cell score). Without the cap the null took all the weight in
+the first epoch of probe-hier, after which sparsemax gives nothing any
+gradient (an absorbing state). With it, a_null <= a_top: the top cell always
+keeps weight; an image with nothing to find encodes at least one window in
+training, while the exact stopping rule can still decide with none.
+
 Crops: the scorer and the encoder read only crops of the image, each padded
 on its own, so the image can stay on the CPU and is never copied whole.
 
@@ -281,6 +288,7 @@ class SupportNet(nn.Module):
             self.u_null = nn.Parameter(torch.zeros(D))
             self.register_buffer('nu_ready', torch.zeros((), dtype=torch.bool))
             self._nu_init = []
+            self.null_cap = bool(conf.get('null_cap', True))     # amendment §3d
         # exploration noise (option perturb, see the module text)
         self.perturb = float(conf.get('perturb', 0.0) or 0.0)
         self.perturb_until = float(conf.get('perturb_until', 0.8))
@@ -512,6 +520,12 @@ class SupportNet(nn.Module):
                 v = zcl[fin] if zn_clean is None else torch.cat([zcl[fin], torch.tensor([zn_clean], dtype=torch.float64)])
                 clean = ((zcl > sparsemax_tau(v)) & fin).numpy()
         zf = z[torch.isfinite(z)]
+        zn_raw = zn
+        if zn is not None and self.null_cap:
+            # the null never scores above the top cell (amendment §3d): the
+            # top cell then always keeps weight, so the null cannot absorb
+            # every image (an absorbing state, probe-hier 2026-12-14)
+            zn = min(zn, float(zf.max()))
         zall = zf if zn is None else torch.cat([zf, zf.new_tensor([zn])])
         tau = sparsemax_tau(zall)
         sup = (z > tau).cpu().numpy()
@@ -531,6 +545,8 @@ class SupportNet(nn.Module):
             m = new[cell_win] >= 0
             rc, region, zc, cell_win = rc[m], region[m], zc[m], new[cell_win[m]]
             win_rc, win_region = win_rc[keep], win_region[keep]
+            if zn is not None and self.null_cap:
+                zn = min(zn_raw, float(zc.max()))       # cap by the top kept cell
             rest = torch.as_tensor(zc if zn is None else np.append(zc, zn))
             tau = sparsemax_tau(rest)           # sparsemax over the kept cells (and the null)
             capped = True
@@ -584,7 +600,10 @@ class SupportNet(nn.Module):
             wi = torch.zeros(0, dtype=torch.long, device=self.device)
         zsum, n = zs.sum(), zs.numel()
         if null_in:
+            # null score capped by the top support cell (as in select)
             nu = self.nu.to(dt) + sel.null_noise
+            if self.null_cap:
+                nu = torch.minimum(nu, zs.max())
             zsum, n = zsum + nu, n + 1
         tau = (zsum - 1) / n
         a = zs - tau

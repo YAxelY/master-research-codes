@@ -60,6 +60,7 @@ from ips_suite.config.experiments import make_conf                              
 from ips_suite.evaluation.metrics import IPSLoss                                     # noqa: E402
 from ips_suite.models.batching import _embed_from_store, _fill_store, _new_store     # noqa: E402
 from ips_suite.models.factory import build_model                                     # noqa: E402
+from ips_suite.training.schedule import adjust_learning_rate                          # noqa: E402
 
 MB = 1e6
 CUDA = torch.cuda.is_available()
@@ -327,6 +328,7 @@ def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null
     crit = IPSLoss()
     B = 16
     hist = []
+    n_step_epoch, it = -(-len(data_tr) // B), 0
     for ep in range(epochs):
         net.train()
         net.reseed(seed * 1000 + ep)
@@ -338,6 +340,10 @@ def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null
             imgs = torch.stack([rgb(data_tr[i][0]) for i in idx])
             lab = torch.tensor([data_tr[i][1] for i in idx], device=device)
             opt.zero_grad()
+            it += 1
+            # the suite's schedule (original IPS code): warm-up over 20 % of the
+            # epochs (10 of 50 in the suite), then cosine to 0.1 % of the peak
+            adjust_learning_rate(0.2 * epochs, epochs, 1e-4, opt, n_step_epoch, it)
             _, loss = net.step(imgs, lab, crit, train=True)
             if freeze_scorer:
                 net.scorer.zero_grad(set_to_none=True)

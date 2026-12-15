@@ -389,23 +389,38 @@ def test_P14_null_starts_inside_the_support():
     assert abs(sel.A.sum() + sel.a_null - 1) < 1e-9
 
 
-def test_P15_null_alone_encodes_nothing_and_still_trains():
+def test_P15_null_cannot_absorb_everything():
+    """Amendment §3d: however large nu is, the null scores no higher than
+    the top cell, so the top cell keeps weight, the scorer and nu still get
+    gradient, and a_null <= a_top (before the cap, probe-hier collapsed to
+    a_null = 1 with no gradient left)."""
     conf, net = _null_net()
     with torch.no_grad():
-        net.nu.fill_(1e6)                                 # nothing can compete
+        net.nu.fill_(1e6)
+        net.u_null.normal_()
     x = image(1)
     sel = net.select(x)
-    assert len(sel.win_rc) == 0 and abs(sel.a_null - 1) < 1e-12
-    calls = []
-    h = net.encoder.register_forward_hook(lambda m, i, o: calls.append(1))
+    assert len(sel.win_rc) >= 1 and 0 < sel.a_null < 1
+    assert sel.a_null <= sel.a.max() + 1e-12
     net.zero_grad(set_to_none=True)
-    lg, _ = net.step(torch.stack([x, x]), torch.tensor([0, 1]), IPSLoss(conf.eps), True)
-    h.remove()
-    assert not calls                                      # the encoder never ran
-    assert torch.allclose(lg[0], (net.b + net.f_null()).detach(), atol=1e-12)
-    assert float(net.u_null.grad.abs().sum()) > 0         # the null evidence learns
-    assert net.needed_windows(torch.zeros(0), torch.zeros(0, 5), net._null_part(sel, torch.float64), 1.0) == 0
-    assert net.predict_fast(x) == (int(lg[0].argmax()), 0)
+    net.step(torch.stack([x, image(2)]), torch.tensor([0, 1]), IPSLoss(conf.eps), True)
+    assert float(net.scorer.out.weight.grad.abs().sum()) > 0
+    # with nu far above, the cap is active: nu itself gets no gradient,
+    # the top cell's score takes its place
+    assert net.nu.grad is None or float(net.nu.grad.abs()) == 0
+
+
+def test_P15b_stopping_can_still_encode_nothing():
+    """The null's share is free in the stopping rule: with evidence that
+    cannot move the decision, inference encodes no window."""
+    conf, net = _null_net()
+    net.eval()
+    with torch.no_grad():
+        net.nu.fill_(1e6)
+        net.W.weight.mul_(1e-6)
+        net.b.copy_(torch.tensor([0., 0., 5., 0., 0.], dtype=net.b.dtype))
+    c, n = net.predict_fast(image(1))
+    assert c == 2 and n == 0
 
 
 @pytest.mark.parametrize('chunk', [1, 64])
@@ -439,7 +454,7 @@ def test_P17_null_weights_match_sparsemax_over_cells_and_null():
     x = image(6)
     sel = net.select(x)
     z = net.score_grid(x).flatten()
-    full = sparsemax(torch.cat([z, net.nu.detach().view(1)]))
+    full = sparsemax(torch.cat([z, torch.minimum(net.nu.detach(), z.max()).view(1)]))
     assert abs(float(full[-1]) - sel.a_null) < 1e-10
     A, a_null = net.weights(x, sel)
     assert abs(float(a_null) - sel.a_null) < 1e-10
@@ -455,7 +470,9 @@ def test_P17b_null_gradient_equals_sparsemax_over_the_whole_map():
     """As P8d, with the null entry: gradients of (A, a_null) from window crops
     equal those of sparsemax over every cell and nu."""
     _, net = _null_net()
-    x = next(x for x in (image(i) for i in range(40)) if 0 < net.select(x).a_null < 1)
+    # an image where nu is below the top cell (cap inactive: nu gets gradient)
+    x = next(x for x in (image(i) for i in range(80)) if 0 < net.select(x).a_null < 1
+             and float(net.nu) < float(net.score_grid(x).max()))
     sel = net.select(x)
     v = torch.randn(len(sel.A) + 1, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
     net.zero_grad(set_to_none=True)
@@ -464,7 +481,7 @@ def test_P17b_null_gradient_equals_sparsemax_over_the_whole_map():
     got = _grads(net)
     net.zero_grad(set_to_none=True)
     z = net.scores(x, 0, net.G, 0, net.G)
-    a = sparsemax(torch.cat([z.flatten(), net.nu.view(1)]))
+    a = sparsemax(torch.cat([z.flatten(), torch.minimum(net.nu, z.max()).view(1)]))
     ac = a[:-1].view(net.G, net.G)
     Ar = torch.zeros(len(sel.A), dtype=a.dtype).index_add(
         0, torch.as_tensor(sel.cell_win), ac[sel.rc[:, 0], sel.rc[:, 1]])

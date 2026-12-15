@@ -49,6 +49,7 @@ from ips_suite.config.experiments import make_conf                              
 from ips_suite.evaluation.metrics import IPSLoss                                     # noqa: E402
 from ips_suite.models.batching import _embed_from_store, _fill_store, _new_store     # noqa: E402
 from ips_suite.models.factory import build_model                                     # noqa: E402
+from ips_suite.training.schedule import adjust_learning_rate                          # noqa: E402
 
 S = 512
 TASKS = ('count', 'many', 'xor', 'quadrant', 'faint')
@@ -172,6 +173,7 @@ def train_eval(kind, task, tr, te, epochs, seed=0, log=print):
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.1)
     crit = IPSLoss()
     B, hist = 16, []
+    n_step_epoch, it = -(-len(tr) // B), 0
     for ep in range(epochs):
         net.train()
         if kind == 'sup':
@@ -184,6 +186,10 @@ def train_eval(kind, task, tr, te, epochs, seed=0, log=print):
             imgs = torch.stack([rgb(tr[i][0]) for i in idx])
             lab = torch.tensor([tr[i][1] for i in idx], device=device)
             opt.zero_grad()
+            it += 1
+            # the suite's schedule (original IPS code): warm-up over 20 % of the
+            # epochs (10 of 50 in the suite), then cosine to 0.1 % of the peak
+            adjust_learning_rate(0.2 * epochs, epochs, 1e-4, opt, n_step_epoch, it)
             if kind == 'sup':
                 _, loss = net.step(imgs, lab, crit, train=True)
             else:
