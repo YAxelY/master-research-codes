@@ -9,6 +9,8 @@
 #    bash submit-v3.sh focus 43       same group, another seed
 #    bash submit-v3.sh seeds64 43     DDR study: IPS, MS-IPS, H-MS-IPS at 64 px and the full image
 #    bash submit-v3.sh seen 42        DDR study: patch size and number of patches (docs/DDR-STUDY.md)
+#    bash submit-v3.sh lesion         DDR study: lesion classifier on 64 px patches (one job)
+#    bash submit-v3.sh lesion_sizes   the same at 32, 64 and 128 px
 #
 #  Groups, in launch order, and number of jobs: focus 14, focus_abl 18, focus_m 36, core 24, ablation 38, mstudy 81, patch 6, base 2, ms 2, lowres 2, hires 4, lowdata 6, misc 2, seeds64 4, seen 13
 #  focus and core are complete; the other lists leave out what an earlier
@@ -34,7 +36,9 @@ case "$GROUP" in
   misc) RUNS=(ddr_ips128_lazy ddr_ips128_i16) ;;
   seeds64) RUNS=(ddr_base896 ddr_ips64 ddr_ms64_32 ddr_h64_32) ;;
   seen) RUNS=(ddr_ips128 ddr_ips64 ddr_ips32 ddr_ips128_m2 ddr_ips128_m5 ddr_ips128_m20 ddr_ips64_m20 ddr_ips64_m40 ddr_ips64_m80 ddr_ips32_m40 ddr_ips32_m80 ddr_ips32_m160 ddr_ips32_m320) ;;
-  *) echo "unknown group: $GROUP (focus focus_abl focus_m core ablation mstudy patch base ms lowres hires lowdata misc seeds64 seen)"; exit 1 ;;
+  lesion) IPS_SCRIPT=analysis/lesion_patches.py IPS_SCRIPT_ARGS="--patch 64 --out results/ips-suite-v3/_lesion_patches_64" sbatch -J v3_lesion run-ips-suite-v3.sh; exit 0 ;;
+  lesion_sizes) IPS_SCRIPT=analysis/lesion_patches.py IPS_SCRIPT_ARGS="--patch 32,64,128 --out results/ips-suite-v3/_lesion_patches_sizes" sbatch -J v3_lesion_sizes run-ips-suite-v3.sh; exit 0 ;;
+  *) echo "unknown group: $GROUP (focus focus_abl focus_m core ablation mstudy patch base ms lowres hires lowdata misc seeds64 seen lesion lesion_sizes)"; exit 1 ;;
 esac
 echo "group $GROUP, seed $SEED: ${#RUNS[@]} jobs"
 for r in "${RUNS[@]}"; do

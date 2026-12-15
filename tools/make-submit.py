@@ -47,6 +47,8 @@ lines = [
     '#    bash submit-v3.sh focus 43       same group, another seed',
     '#    bash submit-v3.sh seeds64 43     DDR study: IPS, MS-IPS, H-MS-IPS at 64 px and the full image',
     '#    bash submit-v3.sh seen 42        DDR study: patch size and number of patches (docs/DDR-STUDY.md)',
+    '#    bash submit-v3.sh lesion         DDR study: lesion classifier on 64 px patches (one job)',
+    '#    bash submit-v3.sh lesion_sizes   the same at 32, 64 and 128 px',
     '#',
     '#  Groups, in launch order, and number of jobs: '
     + ', '.join(f'{g} {len(v)}' for g, v in groups.items()),
@@ -61,8 +63,17 @@ lines = [
 ]
 for g, v in groups.items():
     lines.append(f'  {g}) RUNS=({" ".join(v)}) ;;')
+# analyses of the DDR study: one job each, an analysis script instead of training
+SCRIPTS = {
+    'lesion': ('--patch 64', '_lesion_patches_64'),
+    'lesion_sizes': ('--patch 32,64,128', '_lesion_patches_sizes'),
+}
+for g, (args, out) in SCRIPTS.items():
+    lines.append(f'  {g}) IPS_SCRIPT=analysis/lesion_patches.py '
+                 f'IPS_SCRIPT_ARGS="{args} --out results/ips-suite-v3/{out}" '
+                 f'sbatch -J v3_{g} run-ips-suite-v3.sh; exit 0 ;;')
 lines += [
-    '  *) echo "unknown group: $GROUP (' + ' '.join(groups) + ')"; exit 1 ;;',
+    '  *) echo "unknown group: $GROUP (' + ' '.join(list(groups) + list(SCRIPTS)) + ')"; exit 1 ;;',
     'esac',
     'echo "group $GROUP, seed $SEED: ${#RUNS[@]} jobs"',
     'for r in "${RUNS[@]}"; do',
