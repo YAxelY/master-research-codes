@@ -1,10 +1,78 @@
 {
   "aggregate": {
     "description": "tables, confidence intervals, paired comparisons, setup checks",
-    "needs": ["results"],
+    "needs": [
+      "results"
+    ],
     "gpu": false,
     "datasets": false,
-    "command": ["{python}", "aggregate-ips-suite-v3.py", "{results}", "--boot", "2000"],
+    "command": [
+      "{python}",
+      "aggregate-ips-suite-v3.py",
+      "{results}",
+      "--boot",
+      "2000"
+    ],
     "outputs": "{results}/_aggregate"
+  },
+  "lesion-patches": {
+    "description": "DDR study: ResNet-18 on patches of the lesion-segmentation images, AUROC and AP per lesion type on the 149 validation images (and the 225 test images)",
+    "needs": [],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/lesion_patches.py",
+      "--patch",
+      "64",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
+  },
+  "lesion-patches-sizes": {
+    "description": "DDR study: the same lesion classifier for patches of 32, 64 and 128 px",
+    "needs": [],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/lesion_patches.py",
+      "--patch",
+      "32,64,128",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
+  },
+  "confusion": {
+    "description": "DDR study: per-grade confusion matrices (test and validation) of the DDR runs on the Hub, recall and precision per grade with SD over seeds",
+    "needs": [
+      "results"
+    ],
+    "gpu": false,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/confusion.py",
+      "{results}",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
+  },
+  "plot-seen": {
+    "description": "DDR study: kappa against the share of the image seen and the patch size (group seen); runs the aggregate first",
+    "needs": [
+      "results"
+    ],
+    "gpu": false,
+    "datasets": false,
+    "command": [
+      "bash",
+      "-c",
+      "{python} aggregate-ips-suite-v3.py {results} --boot 2000 && {python} analysis/plot_seen.py {results}/_aggregate --out {out}"
+    ],
+    "outputs": "{out}"
   }
 }

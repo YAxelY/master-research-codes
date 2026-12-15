@@ -248,6 +248,30 @@ for _n in _FOCUS_SEL + _CORE_SEL:
         if _M < _pool(REGISTRY[_n][0]):
             _variant(_n, f'_m{_M}', _g, f'M = {_M}', M=_M)
 
+# ------------------------------------------------- DDR study (2026-12-15)
+# Asked by the supervisor after the focus batch:
+# seeds64  IPS, MS-IPS and H-MS-IPS with patches of 64 px (896 = 14 x 64, no
+#          padding), and the full image, each with three seeds (42, 43, 44),
+#          reported as mean and standard deviation.
+# seen     patch size and number of patches varied independently: IPS with
+#          patches of 32, 64 and 128 px, and M chosen so that about 5, 10, 20
+#          and 40 % of the image is seen (M p^2 / 896^2), plus M = 10 at
+#          every size. One seed (42); the M = 10 run of 64 px is in seeds64.
+SEEDS64 = ('ddr_ips64', 'ddr_ms64_32', 'ddr_h64_32', 'ddr_base896')
+for _n in SEEDS64:
+    REGISTRY[_n][1].add('seeds64')
+_variant('ddr_ips32', '_m320', 'mstudy', 'M = 320', M=320)
+SEEN = {32: (10, 40, 80, 160, 320), 64: (10, 20, 40, 80), 128: (2, 5, 10, 20)}
+for _p, _Ms in SEEN.items():
+    for _M in _Ms:
+        REGISTRY[f'ddr_ips{_p}' + ('' if _M == 10 else f'_m{_M}')][1].add('seen')
+
+
+def seen_fraction(d):
+    """Share of the image's pixels inside the M patches kept (one scale)."""
+    return d['M'] * d['scales'][0] ** 2 / d['img_size'] ** 2
+
+
 for _n, (_d, _g, _) in REGISTRY.items():          # two patch sizes at most
     assert len(_d['scales']) <= 2, _n
 
