@@ -32,7 +32,7 @@ are not known more precisely.
 | 22 | 2026-11-26 | Analyses that need weights or maps run on Kaggle, next to the results, in a generated notebook (`ips-suite-v3-analysis`); only their outputs come back | downloading weights to the laptop is slow; analyses stay scripts of the repository, listed in `analysis/registry.json` | download the artifacts and analyse locally | `analysis/`, `tools/build_notebook.py`, `kaggle/launch.py` |
 | 23 | 2026-11-26 | On Kaggle the image cache goes to `/tmp/ips-cache`, and a cache is only built when the disk has room for it; otherwise the original images are read (same pixels, slower) | the DDR cache filled Kaggle's disk and killed the first focus run | a lossy (JPEG) cache, which would change the pixels against the cluster | `data/datasets.py`, `kaggle/launch.py` |
 | 24 | 2026-11-26 | A session claims a run on the Hub before training it (`claims/<run>.json`), refreshes the claim every epoch and releases it at the end; a claim not refreshed for 2 hours (`IPS_HUB_CLAIM_STALE_MIN`) is considered abandoned | relaunching after Kaggle's 12 h cut, or while an older session still runs, must never train the same run twice | rely on the launcher's shares alone | `training/hub.py` (`RunClaims`), `__main__.py`, `training/runner.py` |
+| 25 | 2026-11-03 | MS-IPS and H-MS-IPS select like IPS: each group of I candidates is cut from the resident image and encoded inside the loop, each scale at its native size; the cascade calls the same `select` at every stage | the thesis notebooks encoded all candidates before the loop, so the I loop no longer bounded memory (peak grew with N); fixed in 39646fe, peak = image + (M + I) patches | encode all candidates once, before the loop | `models/selector.py` (`select`, `embed_coords`), `models/cascade.py` |
 
-Known open issue: in MS-IPS and H-MS-IPS the I loop no longer bounds memory
-(all candidates are materialised before the loop). See
-`../TODO-memoire-boucle-I.md`.
+The issue noted in `../TODO-memoire-boucle-I.md` (I loop not bounding memory in the thesis
+notebooks) is fixed since 39646fe: see decision 25.

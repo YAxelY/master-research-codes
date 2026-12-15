@@ -300,3 +300,17 @@ def test_simultaneous_claims_leave_one_session(hub_module, monkeypatch):
     mine, other = claims_for(hub, 'kaggle-a', now), claims_for(hub, 'kaggle-b', now)
     monkeypatch.setattr(hub.time, 'sleep', lambda seconds: other._write('ddr_ips66_s42', 'race'))
     assert not mine.claim('ddr_ips66_s42')
+
+
+def test_push_outcome_reads_the_words_not_only_the_exit_code(capsys):
+    launch = load('launch', REPO / 'kaggle' / 'launch.py')
+    done = types.SimpleNamespace(returncode=0, stderr='',
+                                 stdout='Kernel version 13 successfully pushed.  Please check progress at x')
+    conflict = types.SimpleNamespace(returncode=0, stderr='',
+                                     stdout='409 Client Error: Conflict for url: https://api.kaggle.com/v1/...')
+    crashed = types.SimpleNamespace(returncode=1, stdout='', stderr='Traceback ...')
+    assert launch.push_outcome('a', done) == 0
+    assert launch.push_outcome('b', conflict) == 1
+    assert launch.push_outcome('c', crashed) == 1
+    err = capsys.readouterr().err
+    assert 'b: PUSH FAILED' in err and 'c: PUSH FAILED' in err and 'a:' not in err

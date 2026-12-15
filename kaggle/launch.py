@@ -172,7 +172,19 @@ def push(account, notebook, metadata, accelerator=None):
         command = ['kernels', 'push', '-p', str(folder)]
         if accelerator:
             command += ['--accelerator', accelerator]
-        return account.kaggle(*command).returncode
+        result = account.kaggle_quiet(*command)
+    return push_outcome(account.username, result)
+
+
+def push_outcome(username, result):
+    """0 if Kaggle accepted the push, else 1. The CLI can print an HTTP error
+    (409 Conflict, for example) and still exit with 0, so its words decide."""
+    text = (result.stdout or '') + (result.stderr or '')
+    print('\n'.join(l for l in text.splitlines() if 'Warning' not in l))
+    if result.returncode == 0 and 'successfully pushed' in text:
+        return 0
+    print(f"{username}: PUSH FAILED, nothing was launched on this account", file=sys.stderr)
+    return 1
 
 
 def checked_commit(args):
@@ -192,6 +204,14 @@ def hub_repo(args, accounts):
     return hub
 
 
+def busy(account, slug):
+    """True when the notebook's current version is queued or running: a new
+    version pushed now would replace it (seen on 2026-12-14: a queued
+    analysis was replaced by the next one pushed to the same notebook)."""
+    check = account.kaggle_quiet('kernels', 'status', f"{account.username}/{slug}")
+    return check.returncode == 0 and ('QUEUED' in check.stdout or 'RUNNING' in check.stdout)
+
+
 def launch_analysis(args):
     analyses = json.loads(ANALYSES.read_text())
     if args.analysis not in analyses:
@@ -203,12 +223,16 @@ def launch_analysis(args):
     tag = time.strftime('%Y-%m-%d_%H%M') + f"_{args.analysis}"
     notebook = notebook_with_settings(analysis_settings_cell(args.analysis, hub, tag, commit),
                                       ANALYSIS_NOTEBOOK)
-    metadata = kernel_metadata(account.username, ANALYSIS_SLUG, ANALYSIS_NOTEBOOK.name,
+    slug = args.slug or ANALYSIS_SLUG
+    metadata = kernel_metadata(account.username, slug, ANALYSIS_NOTEBOOK.name,
                                gpu=args.gpu or spec['gpu'], datasets=spec['datasets'])
-    print(f"{account.username}/{ANALYSIS_SLUG}: analysis {args.analysis} ({spec['description']}), "
+    print(f"{account.username}/{slug}: analysis {args.analysis} ({spec['description']}), "
           f"outputs to {hub}: ips-suite-v3/analysis/{tag}/, code {commit}")
     if args.dry_run:
         return 0
+    if not args.force and busy(account, slug):
+        print(f"{account.username}/{slug} is queued or running: not pushed (--force replaces it)")
+        return 1
     publish_token_dataset(account, replace=args.refresh_token)
     return push(account, notebook, metadata)
 
@@ -219,8 +243,7 @@ def launch(args):
     hub = hub_repo(args, accounts)
     plan = {'date': time.strftime('%Y-%m-%d %H:%M'), 'commit': commit, 'hub': hub,
             'runs': args.runs, 'seeds': args.seeds, 'epochs': args.epochs,
-            'smoke': args.smoke, 'slug': args.slug, 'shares': {}}
-    failures = 0
+            'smoke': args.smoke, 'slug': args.slug, 'shares': {}, 'failed': []}
     for index, account in enumerate(accounts):
         shard = f"{index}/{len(accounts)}" if len(accounts) > 1 else ''
         plan['shares'][account.username] = shard or 'all'
@@ -232,18 +255,24 @@ def launch(args):
               + (f", code check on {args.smoke} images per split" if args.smoke else '')
               + f", code {commit}, hub {hub}")
         if not args.dry_run:
+            if not args.force and busy(account, args.slug):
+                print(f"{account.username}/{args.slug} is queued or running: not pushed (--force replaces it)")
+                plan['failed'].append(account.username)
+                continue
             publish_token_dataset(account, replace=args.refresh_token)
             notebook = notebook_with_settings(settings_cell(args, hub, shard, commit))
             metadata = kernel_metadata(account.username, args.slug)
-            failures += push(account, notebook, metadata, args.accelerator) != 0
+            if push(account, notebook, metadata, args.accelerator) != 0:
+                plan['failed'].append(account.username)
     if not args.dry_run:
         PLAN.write_text(json.dumps(plan, indent=1))
-        print(f"plan written to {PLAN.relative_to(REPO)}")
-    return 1 if failures else 0
+        print(f"plan written to {PLAN.relative_to(REPO)}"
+              + (f" (push failed: {', '.join(plan['failed'])})" if plan['failed'] else ''))
+    return 1 if plan['failed'] else 0
 
 
 def status(args):
-    slug = ANALYSIS_SLUG if args.analysis else args.slug
+    slug = args.slug or (ANALYSIS_SLUG if args.analysis else TRAINING_SLUG)
     codes = [account.kaggle('kernels', 'status', f"{account.username}/{slug}").returncode
              for account in load_accounts(args)]
     return max(codes)
@@ -262,8 +291,12 @@ def main():
     ap.add_argument('--hub-every', type=int, default=2)
     ap.add_argument('--analysis', help="name of an analysis in analysis/registry.json")
     ap.add_argument('--gpu', action='store_true', help="give the analysis a GPU")
-    ap.add_argument('--slug', default=TRAINING_SLUG,
-                    help="Kaggle notebook name; one per account keeps its attached secrets")
+    ap.add_argument('--slug', default=None,
+                    help="Kaggle notebook name; one per account keeps its attached secrets "
+                         f"(default {TRAINING_SLUG}, or {ANALYSIS_SLUG} with --analysis)")
+    ap.add_argument('--force', action='store_true',
+                    help="push even when the notebook's current version is queued or running "
+                         "(it is then replaced)")
     ap.add_argument('--accelerator', help="passed to kaggle kernels push")
     ap.add_argument('--refresh-token', action='store_true',
                     help="replace the Hugging Face token stored on Kaggle")
@@ -277,6 +310,7 @@ def main():
         return status(args)
     if args.analysis:
         return launch_analysis(args)
+    args.slug = args.slug or TRAINING_SLUG
     if not args.runs:
         ap.error("--runs is required to launch")
     return launch(args)

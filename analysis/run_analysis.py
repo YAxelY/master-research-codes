@@ -37,8 +37,9 @@ def run(name, hub_repo, tag, work):
     from huggingface_hub import snapshot_download
     from ips_suite.training.hub import HubMirror, _hf_token
     data = work / 'hub-data'
-    snapshot_download(hub_repo, repo_type='dataset', allow_patterns=hub_patterns(spec['needs']),
-                      local_dir=str(data), token=_hf_token())
+    if spec['needs']:                       # an analysis on the data set alone needs nothing
+        snapshot_download(hub_repo, repo_type='dataset', allow_patterns=hub_patterns(spec['needs']),
+                          local_dir=str(data), token=_hf_token())
     paths = {'python': sys.executable, 'results': str(data / SUITE / 'results'),
              'artifacts': str(data / SUITE / 'artifacts'), 'out': str(work / 'analysis-out')}
     Path(paths['out']).mkdir(parents=True, exist_ok=True)
