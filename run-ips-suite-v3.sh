@@ -21,6 +21,11 @@
 #    IPS_MODE=bench   sbatch -J v3_bench  run-ips-suite-v3.sh
 #    IPS_MODE=eval_v2 sbatch -J v3_evalv2 run-ips-suite-v3.sh
 #
+#  An analysis script instead of training (same environment and data):
+#    IPS_SCRIPT=analysis/lesion_patches.py \
+#    IPS_SCRIPT_ARGS="--patch 64 --out results/ips-suite-v3/_lesion_patches_64" \
+#        sbatch -J v3_lesion run-ips-suite-v3.sh
+#
 #  Dry run, one epoch:
 #    IPS_EPOCHS=1 sbatch -J v3_try run-ips-suite-v3.sh ddr_ips64
 #
@@ -294,7 +299,17 @@ STAMP=".stamp_${SLURM_JOB_ID:-local}_$$"
 touch "$STAMP"
 
 set +e
-PYTHONPATH="$SCRIPT_DIR/src${PYTHONPATH:+:$PYTHONPATH}" python -m ips_suite
+if [ -n "${IPS_SCRIPT:-}" ]; then
+    # an analysis script of the repository instead of training, same
+    # environment and data (IPS_SCRIPT=analysis/lesion_patches.py
+    # IPS_SCRIPT_ARGS="--patch 64 --out results/ips-suite-v3/_lesion_patches"),
+    # run from ips-project/
+    echo "[RUN] script $IPS_SCRIPT ${IPS_SCRIPT_ARGS:-}"
+    # shellcheck disable=SC2086
+    PYTHONPATH="$SCRIPT_DIR/src${PYTHONPATH:+:$PYTHONPATH}" python "$SCRIPT_DIR/$IPS_SCRIPT" ${IPS_SCRIPT_ARGS:-}
+else
+    PYTHONPATH="$SCRIPT_DIR/src${PYTHONPATH:+:$PYTHONPATH}" python -m ips_suite
+fi
 EXIT_CODE=$?
 set -e
 

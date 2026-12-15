@@ -15,6 +15,7 @@ from collections import OrderedDict
 ORDER = ['focus', 'focus_abl', 'focus_m', 'core', 'ablation', 'mstudy',
          'patch', 'base', 'ms', 'lowres', 'hires', 'lowdata', 'misc']
 COMPLETE = ('focus', 'core')
+STANDALONE = ('seeds64', 'seen')
 
 names = OrderedDict((row['run'], row['groups'].split('+'))
                     for row in csv.DictReader(open(sys.argv[1])))
@@ -28,6 +29,11 @@ for g in ORDER:
     groups[g] = [n for n, gs in names.items() if g in gs and n not in seen]
     seen.update(groups[g])
 groups = OrderedDict((g, groups[g]) for g in ORDER)
+# standalone groups: listed in full and left out of the de-duplication above
+# (their runs may already belong to core or mstudy); the DDR study of
+# 2026-12-15 (docs/DDR-STUDY.md)
+for g in STANDALONE:
+    groups[g] = [n for n, gs in names.items() if g in gs]
 
 lines = [
     '#!/bin/bash',
@@ -39,6 +45,8 @@ lines = [
     '#    bash submit-v3.sh focus_abl 42   its ablations: self-attention, random, coarse zones trained',
     '#    bash submit-v3.sh focus_m 42     its values of M',
     '#    bash submit-v3.sh focus 43       same group, another seed',
+    '#    bash submit-v3.sh seeds64 43     DDR study: IPS, MS-IPS, H-MS-IPS at 64 px and the full image',
+    '#    bash submit-v3.sh seen 42        DDR study: patch size and number of patches (docs/DDR-STUDY.md)',
     '#',
     '#  Groups, in launch order, and number of jobs: '
     + ', '.join(f'{g} {len(v)}' for g, v in groups.items()),
