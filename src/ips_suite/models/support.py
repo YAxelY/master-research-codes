@@ -139,6 +139,18 @@ threshold of the first training images. Not with hier_block or the null
 entry. The stopping rule is unchanged (it uses the remaining weight, now not
 bounded by 1).
 
+Gate 'max' (amendment §3h, 2026-12-16): the weights are those of sparsemax
+with the floor, then each divided by the largest window weight of the image:
+the heaviest window votes 1, the others between 0 and 1. Why: probe-gate
+showed that without a bound the weights run away (the cross-entropy falls
+when the logits are scaled), while a total of 1 cannot count. Dividing by
+the largest weight bounds each vote by 1 (no runaway) and lets k equal
+windows vote k (counting). The selection is unchanged (same support), so
+the floor's robustness to a shift of every score is kept. Applied from the
+first epoch (not only after the floor's start), so the scale of the logits
+does not jump. The gradient goes through the maximum (to the heaviest
+window). Not with hier_block.
+
 Crops: the scorer and the encoder read only crops of the image, each padded
 on its own, so the image can stay on the CPU and is never copied whole.
 
@@ -378,11 +390,11 @@ class SupportNet(nn.Module):
             # the window evidence is learned first (see the module text)
             self.floor_from = float(conf.get('floor_from', 0.2))
         self.gate = str(conf.get('gate', 'sparsemax') or 'sparsemax')
-        if self.gate not in ('sparsemax', 'relu', 'relu_bg'):
+        if self.gate not in ('sparsemax', 'relu', 'relu_bg', 'max'):
             raise ValueError(f"unknown gate {self.gate}")
         if self.gate != 'sparsemax':
             if not self.floor or self.hier:
-                raise ValueError("gate relu/relu_bg needs the floor and no hier_block (§3g)")
+                raise ValueError("gate relu/relu_bg/max needs the floor and no hier_block (§3g, §3h)")
             if self.gate == 'relu_bg':
                 self.m = nn.Parameter(torch.zeros(()))      # raw score units
         self.cost = float(conf.get('cost', 0.0) or 0.0)
@@ -454,6 +466,7 @@ class SupportNet(nn.Module):
                 'fine_scored_share_mean': float(a['blocks'].mean()),
                 'probe_images': int(a['probe'].sum()),
                 'mass_mean': float(a['mass'].mean()),
+                'vote_total_mean': float(a['votes'].mean()),
                 'cost_scores_mean': float(np.mean(C)) if C else 0.0,
                 'n_images': len(L),
                 'beta': float(self.log_beta.exp())}
@@ -667,7 +680,7 @@ class SupportNet(nn.Module):
             m = new[cell_win] >= 0
             rc, region, zc, cell_win = rc[m], region[m], zc[m], new[cell_win[m]]
             win_rc, win_region = win_rc[keep], win_region[keep]
-            if self.floor_on and self.gate != 'sparsemax':
+            if self.floor_on and self.gate in ('relu', 'relu_bg'):
                 pass                            # threshold unchanged: no total to restore
             else:
                 if zn is not None and self.null_cap:
@@ -683,6 +696,11 @@ class SupportNet(nn.Module):
         cell_noise = (noise[torch.as_tensor(rc[:, 0]), torch.as_tensor(rc[:, 1])].numpy()
                       if noise is not None else np.zeros(len(rc)))
         A = np.bincount(cell_win, weights=a, minlength=len(win_rc)).astype(np.float64)
+        mass_raw = float(A.sum())
+        if self.gate == 'max' and len(A) and A.max() > 0:
+            # each vote divided by the heaviest (§3h)
+            amax = float(A.max())
+            A, a = A / amax, a / amax
         order = np.argsort(-A, kind='stable')           # heaviest window first
         inv = np.empty_like(order)
         inv[order] = np.arange(len(order))
@@ -693,13 +711,14 @@ class SupportNet(nn.Module):
                               a_null=float(a_null), cell_noise=cell_noise,
                               null_noise=float(n_null), noise=noise, fine_share=blocks,
                               tau_const=bool(tau_const), probe=probe, mass=float(A.sum()),
-                              bg=float(bg), tau_m=bool(tau_m))
+                              bg=float(bg), tau_m=bool(tau_m), mass_raw=mass_raw)
         if self.training:
             explored = float((~clean[rc[:, 0], rc[:, 1]]).mean()) if clean is not None and len(rc) else 0.0
             self._log.append({'cells': len(rc), 'regions': sel.n_regions,
                               'windows': len(sel.win_rc), 'capped': float(capped),
                               'null': float(a_null), 'explored': explored, 'eps': eps,
-                              'blocks': blocks, 'probe': float(probe), 'mass': float(A.sum())})
+                              'blocks': blocks, 'probe': float(probe), 'mass': float(sel.mass_raw),
+                              'votes': float(A.sum())})
         return sel
 
     @torch.no_grad()
@@ -767,6 +786,8 @@ class SupportNet(nn.Module):
             tau = (zsum - 1) / n
         a = zs - tau
         A = torch.zeros(len(sel.win_rc), device=self.device, dtype=a.dtype).index_add(0, wi, a)
+        if self.gate == 'max' and len(A) and float(A.detach().max()) > 0:
+            A = A / A.max()                             # §3h, gradient through the max
         a_null = (nu - tau) if null_in else torch.zeros((), device=self.device, dtype=dt)
         return A, a_null
 

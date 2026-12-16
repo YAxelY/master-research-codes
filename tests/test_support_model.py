@@ -1351,3 +1351,128 @@ def test_P22h_time_guard_keeps_the_threshold(gate):
     s = net.select(x)
     assert s.capped and len(s.win_rc) == 3 and abs(s.tau - sf.tau) < 1e-12
     assert np.allclose(s.A, sf.A[:3], atol=1e-9)
+
+
+# ---------------------------------------------------------------- P23: gate max (§3h)
+def _max_net(seed=0, top=None, x=None, ready=True, **kw):
+    conf, net = small(seed=seed, floor=True, gate='max', **kw)
+    conf.n_epoch = 10
+    if ready:
+        net.floor_ready.fill_(True)
+    if top is not None:
+        with torch.no_grad():
+            zmax = float(net.score_grid(x).max())
+            net.scorer.out.bias.add_((top - zmax) / float(net.log_beta.exp()))
+    return conf, net
+
+
+@pytest.mark.parametrize('top', [0.05, 0.4, 5.0])
+def test_P23a_votes_are_the_floor_weights_divided_by_the_largest(top):
+    """Same support as the floor model; each window weight divided by the
+    largest: the heaviest votes 1, all in (0, 1]."""
+    x = image(3)
+    _, net = _max_net(top=top, x=x)
+    _, ref = _floor_net(top=top, x=x)
+    ref.load_state_dict(net.state_dict(), strict=False)
+    net.eval(), ref.eval()
+    s, r = net.select(x), ref.select(x)
+    assert np.array_equal(s.rc, r.rc) and abs(s.tau - r.tau) < 1e-12
+    assert np.allclose(s.A, r.A / r.A.max(), atol=1e-12)
+    assert abs(s.A[0] - 1.0) < 1e-12 and (s.A > 0).all() and (s.A <= 1 + 1e-12).all()
+    assert abs(s.mass_raw - r.mass) < 1e-9
+
+
+def test_P23b_k_equal_windows_vote_k():
+    """Counting: the vote total equals the number of windows of equal weight
+    (sparsemax alone would give 1)."""
+    x = image(0)
+    _, net = _max_net(top=5.0, x=x)
+    net.eval()
+    sel = net.select(x)
+    A, _ = net.weights(x, sel)
+    assert abs(float(A.sum()) - float(np.sum(sel.A))) < 1e-9
+    # synthetic check of the rule itself
+    for k in (1, 2, 4, 7):
+        v = torch.full((k,), 1.0 / k, dtype=torch.float64)
+        assert abs(float((v / v.max()).sum()) - k) < 1e-12
+
+
+@pytest.mark.parametrize('top', [0.05, 0.4, 5.0])
+def test_P23c_two_pass_gradient_equals_whole_graph(top):
+    imgs = torch.stack([image(i) for i in range(3)])
+    conf, net = _max_net(top=top, x=imgs[0], enc_chunk=2)
+    net.train()
+    crit = IPSLoss(conf.eps)
+    lab = torch.tensor([0, 2, 4])
+    net.zero_grad(set_to_none=True)
+    sels = [net.select(x) for x in imgs]
+    logits = torch.stack([net.forward_one(x, s) for x, s in zip(imgs, sels)])
+    crit(logits, lab).backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    lg2, _ = net.step(imgs, lab, crit, train=True)
+    got = _grads(net)
+    assert torch.allclose(lg2, logits.detach(), atol=1e-12)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    assert float(ref['scorer.out.weight'].abs().sum()) > 0
+
+
+@pytest.mark.parametrize('top', [0.05, 0.4, 5.0])
+def test_P23d_gradient_equals_autograd_through_the_whole_map(top):
+    """Window weights from the whole map by definition (projection with the
+    floor, then divided by the largest window weight), autograd."""
+    x = image(5)
+    _, net = _max_net(top=top, x=x)
+    net.train()
+    sel = net.select(x)
+    assert not sel.probe and len(sel.rc)
+    v = torch.randn(len(sel.A), dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    net.zero_grad(set_to_none=True)
+    (net.weights(x, sel)[0] * v).sum().backward()
+    got = _grads(net)
+    net.zero_grad(set_to_none=True)
+    z = net.scores(x, 0, net.G, 0, net.G)
+    zs = z[sel.rc[:, 0], sel.rc[:, 1]]
+    tau = zs.new_tensor(sel.tau) if sel.tau_const else (zs.sum() - 1) / zs.numel()
+    A = torch.zeros(len(sel.A), dtype=z.dtype).index_add(0, torch.as_tensor(sel.cell_win), zs - tau)
+    ((A / A.max()) * v).sum().backward()
+    ref = _grads(net)
+    for n in ('scorer.stem.weight', 'scorer.out.weight', 'scorer.out.bias', 'log_beta'):
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+def test_P23e_nothing_above_the_floor_reads_nothing_and_probes():
+    x = image(1)
+    _, net = _max_net(top=-1.0, x=x)
+    net.eval()
+    with torch.no_grad():
+        net.b.copy_(torch.arange(5, dtype=torch.float64))
+    sel = net.select(x)
+    assert len(sel.win_rc) == 0
+    assert torch.equal(net.forward_one(x, sel).detach(), net.b.detach())
+    assert net.predict_fast(x) == (4, 0)
+    net.train()
+    sel = net.select(x)
+    assert sel.probe and len(sel.win_rc) == 1 and float(sel.A.sum()) == 0.0
+    A, _ = net.weights(x, sel)
+    assert float(A.sum()) == 0.0 and torch.isfinite(A).all()
+
+
+def test_P23f_stopping_never_changes_the_prediction():
+    for top in (0.1, 0.5, 5.0):
+        for i in range(4):
+            x = image(30 + i)
+            _, net = _max_net(seed=i, top=top, x=x)
+            net.eval()
+            assert net.predict_fast(x)[0] == int(net.forward_one(x).argmax())
+
+
+def test_P23g_applied_before_the_floor_starts():
+    """During the warm-up (plain sparsemax) the votes are already divided by
+    the largest: no jump of the logit scale at the start."""
+    x = image(2)
+    _, net = _max_net(top=5.0, x=x, ready=False, floor_from=0.5)
+    net.train(); net.set_epoch(0)
+    sel = net.select(x)
+    assert not sel.tau_const and abs(sel.A[0] - 1.0) < 1e-12

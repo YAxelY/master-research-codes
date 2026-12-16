@@ -358,6 +358,7 @@ def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null
                      'no_window_images': lg.get('no_window_images'),
                      'probe_images': lg.get('probe_images'), 'mass_mean': lg.get('mass_mean'),
                      'cost_scores_mean': lg.get('cost_scores_mean'),
+                     'vote_total_mean': lg.get('vote_total_mean'),
                      'explored_share': lg.get('explored_share_mean'), 'perturb_eps': lg.get('perturb_eps'), **{f'val_{k}': v for k, v in ev.items()
                                                  if not isinstance(v, dict)}})
         log(f"  {'frozen' if freeze_scorer else 'learned'}{' null' if null_cell else ''} {extra} ep {ep + 1}: {hist[-1]}")
@@ -456,6 +457,11 @@ SYNTH_SETS = {
     'gate': [('floor', dict(floor=True)),
              ('relu', dict(floor=True, gate='relu')),
              ('relu_bg', dict(floor=True, gate='relu_bg'))],
+    # amendment §3h: votes divided by the largest window weight
+    'max': [('floor', dict(floor=True)),
+            ('max', dict(floor=True, gate='max')),
+            ('max_cost0.01', dict(floor=True, gate='max', cost=0.01)),
+            ('max_cost0.1', dict(floor=True, gate='max', cost=0.1))],
 }
 
 # brightness and contrast changes of the test images (set 'gate'): a model
@@ -513,13 +519,13 @@ def part_synth(n_tr, n_te, epochs, res, which='v2'):
         net, hist = train_synth(False, tr, te, epochs, **kw)
         ev = eval_synth(net, te)
         B[name] = {'test': ev, 'history': hist}
-        if which == 'gate':
+        if which in ('gate', 'max'):
             B[name]['shift'] = {}
             for sname, a, b in SHIFTS:
                 te_s = [(a * d[0] + b,) + tuple(d[1:]) for d in te]
                 e = eval_synth(net, te_s)
                 B[name]['shift'][sname] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
-        if which in ('hier', 'floor', 'cost', 'gate'):
+        if which in ('hier', 'floor', 'cost', 'gate', 'max'):
             B[name]['select_by_size'] = time_select(net, kw, (512, 1024) if len(te) < 100 else (512, 2048, 3584))
         print('B', name, ev, flush=True)
         del net
