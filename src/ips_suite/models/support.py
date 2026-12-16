@@ -106,6 +106,19 @@ epoch 1, only the probe from epoch 2).
 With hier_block, the pruning uses max(tau_lb, 0): every block whose bound is
 at or below 0 is skipped, still exactly.
 
+Option cost (amendment §3f, 2026-12-16; needs the floor): in training the
+loss gains cost/B * sum over the support cells of max(z, 0), z the scores in
+sparsemax units, from the floor's start on. Why: probe-floor showed that the
+classification loss alone never puts an image below the floor (images with
+nothing to find kept the most windows). The term is a compute cost (as the
+ponder cost of Graves, arXiv:1603.08983, 2016, but on the scores of the
+selected cells): while tau > 0 a shift of every score leaves the weights
+unchanged (sparsemax is shift invariant), so the cost only lowers the
+threshold, at no price in the prediction, until the floor binds; from then
+on a cell keeps weight only if its evidence pays for it. One hand-set
+weight, reported with its curve (accuracy against windows), not tuned on
+the test.
+
 Crops: the scorer and the encoder read only crops of the image, each padded
 on its own, so the image can stay on the CPU and is never copied whole.
 
@@ -344,6 +357,9 @@ class SupportNet(nn.Module):
             # plain sparsemax until this share of the epochs (the warm-up):
             # the window evidence is learned first (see the module text)
             self.floor_from = float(conf.get('floor_from', 0.2))
+        self.cost = float(conf.get('cost', 0.0) or 0.0)
+        if self.cost and not self.floor:
+            raise ValueError("cost needs the floor (§3f)")
 
         # what the evaluation code expects of a patch model
         self.M = self.max_windows or 64                # windows kept in the saved predictions
@@ -353,6 +369,7 @@ class SupportNet(nn.Module):
         cand = np.stack([np.zeros(k * k, np.int64), r * self.p, c * self.p], 1)
         self.spec = SimpleNamespace(sizes=[self.p], candidates=torch.as_tensor(cand))
         self._log = []
+        self._cost_log = []
         self.last = []
 
     # -------------------------------------------------------------- plumbing
@@ -393,6 +410,7 @@ class SupportNet(nn.Module):
 
     def pop_log(self):
         L, self._log = self._log, []
+        C, self._cost_log = self._cost_log, []
         if not L:
             return {}
         a = {k: np.array([d[k] for d in L], float) for k in L[0]}
@@ -408,6 +426,7 @@ class SupportNet(nn.Module):
                 'fine_scored_share_mean': float(a['blocks'].mean()),
                 'probe_images': int(a['probe'].sum()),
                 'mass_mean': float(a['mass'].mean()),
+                'cost_scores_mean': float(np.mean(C)) if C else 0.0,
                 'n_images': len(L),
                 'beta': float(self.log_beta.exp())}
 
@@ -686,6 +705,7 @@ class SupportNet(nn.Module):
         else:
             zs = torch.zeros(0, device=self.device, dtype=dt)
             wi = torch.zeros(0, dtype=torch.long, device=self.device)
+        self._zs = zs                                  # for the cost (§3f)
         zsum, n = zs.sum(), zs.numel()
         if null_in:
             # null score capped by the top support cell (as in select)
@@ -766,6 +786,10 @@ class SupportNet(nn.Module):
                 fn = self.f_null()
                 sur = sur + a_null * (fn.detach() @ gb).to(a_null.dtype) \
                     + float(s.a_null) * (fn @ gb)
+            if self.cost and self.floor_on and self._zs.numel():
+                cz = self._zs.clamp(min=0).sum()
+                sur = sur + (self.cost / len(imgs)) * cz
+                self._cost_log.append(float(cz))
             if sur.requires_grad:
                 sur.backward()
             Ad = A.detach().to(f.dtype)

@@ -1113,3 +1113,71 @@ def test_P20l_plain_sparsemax_until_floor_from():
     net.set_epoch(5)
     net.select(x)
     assert not torch.equal(net.scorer.out.bias, b0)          # the start has begun
+
+
+# ---------------------------------------------------------------- P21: cost (§3f)
+def test_P21_cost_needs_the_floor():
+    with pytest.raises(ValueError):
+        small(cost=0.1)
+
+
+def _cost_reference(net, imgs, lab, crit, lam):
+    """Whole graph: classification loss + lam/B * sum of max(z, 0) over the
+    support cells of each image."""
+    sels = [net.select(x) for x in imgs]
+    terms = []
+    for x, s in zip(imgs, sels):
+        lg = net.forward_one(x, s)
+        terms.append((lg, net._zs.clamp(min=0).sum()))
+    logits = torch.stack([t[0] for t in terms])
+    loss = crit(logits, lab) + lam / len(imgs) * sum(t[1] for t in terms)
+    return logits, loss
+
+
+@pytest.mark.parametrize('top', [0.05, 0.4, 5.0])
+def test_P21a_two_pass_gradient_with_cost_equals_whole_graph(top):
+    lam = 0.3
+    imgs = torch.stack([image(i) for i in range(3)])
+    conf, net = _floor_net(top=top, x=imgs[0], enc_chunk=2, cost=lam)
+    net.train()
+    crit = IPSLoss(conf.eps)
+    lab = torch.tensor([0, 2, 4])
+    net.zero_grad(set_to_none=True)
+    logits, loss = _cost_reference(net, imgs, lab, crit, lam)
+    loss.backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    lg2, _ = net.step(imgs, lab, crit, train=True)
+    got = _grads(net)
+    assert torch.allclose(lg2, logits.detach(), atol=1e-12)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    assert net.pop_log()['cost_scores_mean'] > 0
+    # and the cost changes the scorer's gradient (it is not a no-op)
+    _, net0 = _floor_net(top=top, x=imgs[0], enc_chunk=2)
+    net0.train()
+    net0.zero_grad(set_to_none=True)
+    net0.step(imgs, lab, crit, train=True)
+    assert not torch.allclose(_grads(net0)['scorer.out.bias'], got['scorer.out.bias'])
+
+
+def test_P21b_no_cost_before_the_floor_starts():
+    """Before the floor's start (floor_ready False, epoch before floor_from)
+    the cost model trains exactly like the floor model without cost."""
+    imgs = torch.stack([image(i) for i in range(2)])
+    lab = torch.tensor([1, 3])
+    grads = []
+    for kw in (dict(), dict(cost=0.5)):
+        conf, net = small(floor=True, floor_from=0.5, enc_chunk=2, **kw)
+        conf.n_epoch = 10
+        with torch.no_grad():                      # scores above 0, so a cost would bite
+            zmax = float(net.score_grid(imgs[0]).max())
+            net.scorer.out.bias.add_((5.0 - zmax) / float(net.log_beta.exp()))
+        net.train(); net.set_epoch(0)
+        net.zero_grad(set_to_none=True)
+        net.step(imgs, lab, IPSLoss(conf.eps), train=True)
+        grads.append(_grads(net))
+    for n in grads[0]:
+        assert torch.equal(grads[0][n], grads[1][n]), n
+    assert not bool(net.floor_ready)
+

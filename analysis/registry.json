@@ -173,5 +173,22 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-cost": {
+    "description": "design probe 4, version 7: compute cost on the support scores (design \u00a73f), weights 0.01, 0.1, 1 against the floor alone; synthetic spots; selection time at 512, 2048, 3584 px",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_support.py",
+      "--part",
+      "synth",
+      "--synth-set",
+      "cost",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

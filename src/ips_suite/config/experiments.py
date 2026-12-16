@@ -330,3 +330,7 @@ reg('ddr_sup64', DDR_BASE, 'support', 'support', 'sparse support, windows of 64'
 # images with nothing to find used the most windows)
 reg('ddr_sup64n', DDR_BASE, 'support', 'support', 'sparse support with a null entry',
     null_cell=True, **SUP)
+# amendment of 2026-12-15 (§3e): the floor (weights on {a >= 0, sum <= 1})
+# replaces the null entry; probe-floor: same accuracy, faint task fixed
+reg('ddr_sup64f', DDR_BASE, 'support', 'support', 'sparse support with the floor',
+    floor=True, **SUP)

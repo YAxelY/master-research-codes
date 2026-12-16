@@ -356,6 +356,8 @@ def train_synth(freeze_scorer, data_tr, data_te, epochs, seed=0, log=print, null
                      'train_windows_mean': lg.get('windows_mean'), 'capped': lg.get('capped_images'),
                      'beta': lg.get('beta'), 'null_weight_mean': lg.get('null_weight_mean'),
                      'no_window_images': lg.get('no_window_images'),
+                     'probe_images': lg.get('probe_images'), 'mass_mean': lg.get('mass_mean'),
+                     'cost_scores_mean': lg.get('cost_scores_mean'),
                      'explored_share': lg.get('explored_share_mean'), 'perturb_eps': lg.get('perturb_eps'), **{f'val_{k}': v for k, v in ev.items()
                                                  if not isinstance(v, dict)}})
         log(f"  {'frozen' if freeze_scorer else 'learned'}{' null' if null_cell else ''} {extra} ep {ep + 1}: {hist[-1]}")
@@ -445,6 +447,11 @@ SYNTH_SETS = {
               ('floor', dict(floor=True)),
               ('floor_eps0.3', dict(floor=True, perturb=0.3)),
               ('floor_hier4', dict(floor=True, hier_block=4, hier_bound=1.0))],
+    # amendment §3f: compute cost on the support scores, a log sweep of its weight
+    'cost': [('floor', dict(floor=True)),
+             ('floor_cost0.01', dict(floor=True, cost=0.01)),
+             ('floor_cost0.1', dict(floor=True, cost=0.1)),
+             ('floor_cost1', dict(floor=True, cost=1.0))],
 }
 
 
@@ -498,7 +505,7 @@ def part_synth(n_tr, n_te, epochs, res, which='v2'):
         net, hist = train_synth(False, tr, te, epochs, **kw)
         ev = eval_synth(net, te)
         B[name] = {'test': ev, 'history': hist}
-        if which in ('hier', 'floor'):
+        if which in ('hier', 'floor', 'cost'):
             B[name]['select_by_size'] = time_select(net, kw, (512, 1024) if len(te) < 100 else (512, 2048, 3584))
         print('B', name, ev, flush=True)
         del net
