@@ -452,7 +452,15 @@ SYNTH_SETS = {
              ('floor_cost0.01', dict(floor=True, cost=0.01)),
              ('floor_cost0.1', dict(floor=True, cost=0.1)),
              ('floor_cost1', dict(floor=True, cost=1.0))],
+    # amendment §3g: weights without the total limit; relative threshold
+    'gate': [('floor', dict(floor=True)),
+             ('relu', dict(floor=True, gate='relu')),
+             ('relu_bg', dict(floor=True, gate='relu_bg'))],
 }
+
+# brightness and contrast changes of the test images (set 'gate'): a model
+# whose threshold is relative should read about the same windows
+SHIFTS = [('plus0.5', 1.0, 0.5), ('minus0.5', 1.0, -0.5), ('contrast1.5', 1.5, 0.0)]
 
 
 _BIG = {}
@@ -505,7 +513,13 @@ def part_synth(n_tr, n_te, epochs, res, which='v2'):
         net, hist = train_synth(False, tr, te, epochs, **kw)
         ev = eval_synth(net, te)
         B[name] = {'test': ev, 'history': hist}
-        if which in ('hier', 'floor', 'cost'):
+        if which == 'gate':
+            B[name]['shift'] = {}
+            for sname, a, b in SHIFTS:
+                te_s = [(a * d[0] + b,) + tuple(d[1:]) for d in te]
+                e = eval_synth(net, te_s)
+                B[name]['shift'][sname] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
+        if which in ('hier', 'floor', 'cost', 'gate'):
             B[name]['select_by_size'] = time_select(net, kw, (512, 1024) if len(te) < 100 else (512, 2048, 3584))
         print('B', name, ev, flush=True)
         del net

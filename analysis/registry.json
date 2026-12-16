@@ -190,5 +190,22 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-gate": {
+    "description": "design probe 4, version 8: weights without the total limit (design \u00a73g): relu and relu against the image's median, against the floor; test images also shifted in brightness and contrast; synthetic spots; selection time at 512, 2048, 3584 px",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_support.py",
+      "--part",
+      "synth",
+      "--synth-set",
+      "gate",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

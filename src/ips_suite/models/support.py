@@ -119,6 +119,26 @@ on a cell keeps weight only if its evidence pays for it. One hand-set
 weight, reported with its curve (accuracy against windows), not tuned on
 the test.
 
+Option gate (amendment §3g, 2026-12-16): how the weights follow from the
+scores once the floor has started. 'sparsemax' (default): the floor above.
+'relu': a = max(z, 0), no limit on the total. 'relu_bg': a = max(z - t, 0)
+with t = median(z) + beta m, the median over the image's cells held constant
+in the gradient and m learned (in raw score units, as the scorer's bias).
+Why: probe-floor and probe-cost (2026-12-16) showed that weights summing to
+at most 1 cannot count (n spots get about 1/n each), so the model reads the
+count from the weight given to the background and images with nothing to
+find read the most windows. Without the limit each window adds its own vote
+and an image with nothing above t reads nothing. 'relu' is absolute (a shift
+of every score changes how much is read); 'relu_bg' measures each score
+against the image's own median, as a detector with a threshold relative to
+the noise level (CFAR, from memory, to check), so a shift of every score
+reads the same cells. Uses the floor's machinery (warm-up as plain
+sparsemax, data-dependent start, probe window); the start sets m (relu_bg)
+or the scorer's bias (relu) so that the threshold is the median sparsemax
+threshold of the first training images. Not with hier_block or the null
+entry. The stopping rule is unchanged (it uses the remaining weight, now not
+bounded by 1).
+
 Crops: the scorer and the encoder read only crops of the image, each padded
 on its own, so the image can stay on the CPU and is never copied whole.
 
@@ -357,6 +377,14 @@ class SupportNet(nn.Module):
             # plain sparsemax until this share of the epochs (the warm-up):
             # the window evidence is learned first (see the module text)
             self.floor_from = float(conf.get('floor_from', 0.2))
+        self.gate = str(conf.get('gate', 'sparsemax') or 'sparsemax')
+        if self.gate not in ('sparsemax', 'relu', 'relu_bg'):
+            raise ValueError(f"unknown gate {self.gate}")
+        if self.gate != 'sparsemax':
+            if not self.floor or self.hier:
+                raise ValueError("gate relu/relu_bg needs the floor and no hier_block (§3g)")
+            if self.gate == 'relu_bg':
+                self.m = nn.Parameter(torch.zeros(()))      # raw score units
         self.cost = float(conf.get('cost', 0.0) or 0.0)
         if self.cost and not self.floor:
             raise ValueError("cost needs the floor (§3f)")
@@ -607,7 +635,13 @@ class SupportNet(nn.Module):
         zall = zf if zn is None else torch.cat([zf, zf.new_tensor([zn])])
         tau = sparsemax_tau(zall) if zall.numel() else 0.0
         tau_const = False               # True: tau held constant in the gradient (floor, probe)
-        if self.floor_on and tau <= 0.0:
+        bg, tau_m = 0.0, False
+        if self.floor_on and self.gate == 'relu':
+            tau, tau_const = 0.0, True
+        elif self.floor_on and self.gate == 'relu_bg':
+            bg = float(zf.median()) if zf.numel() else 0.0
+            tau, tau_m = bg + float(self.log_beta.detach().exp() * self.m.detach()), True
+        elif self.floor_on and tau <= 0.0:
             tau, tau_const = 0.0, True
         sup = (z > tau).cpu().numpy()
         probe = False
@@ -616,7 +650,7 @@ class SupportNet(nn.Module):
             zz = torch.where(torch.isfinite(z), z, torch.full_like(z, float('-inf')))
             i = int(zz.flatten().argmax())
             sup.flat[i] = True
-            tau, tau_const, probe = float(zz.flatten()[i]), True, True
+            tau, tau_const, probe, tau_m = float(zz.flatten()[i]), True, True, False
         lab, n_reg = components(sup)
         rc = np.stack(np.nonzero(sup), 1)
         region = lab[sup]
@@ -633,13 +667,16 @@ class SupportNet(nn.Module):
             m = new[cell_win] >= 0
             rc, region, zc, cell_win = rc[m], region[m], zc[m], new[cell_win[m]]
             win_rc, win_region = win_rc[keep], win_region[keep]
-            if zn is not None and self.null_cap:
-                zn = min(zn_raw, float(zc.max()))       # cap by the top kept cell
-            rest = torch.as_tensor(zc if zn is None else np.append(zc, zn))
-            tau = sparsemax_tau(rest)           # sparsemax over the kept cells (and the null)
-            if self.floor_on and not probe:
-                tau_const = tau <= 0.0
-                tau = max(tau, 0.0)
+            if self.floor_on and self.gate != 'sparsemax':
+                pass                            # threshold unchanged: no total to restore
+            else:
+                if zn is not None and self.null_cap:
+                    zn = min(zn_raw, float(zc.max()))   # cap by the top kept cell
+                rest = torch.as_tensor(zc if zn is None else np.append(zc, zn))
+                tau = sparsemax_tau(rest)       # sparsemax over the kept cells (and the null)
+                if self.floor_on and not probe:
+                    tau_const = tau <= 0.0
+                    tau = max(tau, 0.0)
             capped = True
         a = zc - tau
         a_null = max(zn - tau, 0.0) if zn is not None else 0.0
@@ -655,7 +692,8 @@ class SupportNet(nn.Module):
                               n_regions_before_cap=int(n_reg), capped=capped,
                               a_null=float(a_null), cell_noise=cell_noise,
                               null_noise=float(n_null), noise=noise, fine_share=blocks,
-                              tau_const=bool(tau_const), probe=probe, mass=float(A.sum()))
+                              tau_const=bool(tau_const), probe=probe, mass=float(A.sum()),
+                              bg=float(bg), tau_m=bool(tau_m))
         if self.training:
             explored = float((~clean[rc[:, 0], rc[:, 1]]).mean()) if clean is not None and len(rc) else 0.0
             self._log.append({'cells': len(rc), 'regions': sel.n_regions,
@@ -670,6 +708,13 @@ class SupportNet(nn.Module):
         scorer with hier) so that 0 is the median, over the first NU_INIT
         training images, of the sparsemax threshold: the model starts with
         the support plain sparsemax would give (§3e)."""
+        if self.gate == 'relu_bg':
+            # m such that median(z) + beta m is the median sparsemax threshold
+            self._fl_tau.append(sparsemax_tau(z.flatten()) - float(z.flatten().median()))
+            self.m.fill_(float(np.median(self._fl_tau)) / float(self.log_beta.exp()))
+            if len(self._fl_tau) >= NU_INIT:
+                self.floor_ready.fill_(True)
+            return
         self._fl_tau.append(sparsemax_tau(z.flatten()) - self._fl_shift)   # in unshifted units
         total = -float(np.median(self._fl_tau))
         delta = total - self._fl_shift
@@ -713,7 +758,10 @@ class SupportNet(nn.Module):
             if self.null_cap:
                 nu = torch.minimum(nu, zs.max())
             zsum, n = zsum + nu, n + 1
-        if getattr(sel, 'tau_const', False):
+        if getattr(sel, 'tau_m', False):
+            # relu_bg (§3g): median held constant, the margin m learned
+            tau = zs.new_tensor(sel.bg) + self.log_beta.exp().to(zs.dtype) * self.m.to(zs.dtype)
+        elif getattr(sel, 'tau_const', False):
             tau = zs.new_tensor(sel.tau)                # floor or probe (§3e): a constant
         else:
             tau = (zsum - 1) / n

@@ -1181,3 +1181,173 @@ def test_P21b_no_cost_before_the_floor_starts():
         assert torch.equal(grads[0][n], grads[1][n]), n
     assert not bool(net.floor_ready)
 
+
+
+# ---------------------------------------------------------------- P22: gate (§3g)
+def test_P22_gate_settings_are_checked():
+    with pytest.raises(ValueError):
+        small(gate='softmax', floor=True)
+    with pytest.raises(ValueError):
+        small(gate='relu')                                   # needs the floor
+    with pytest.raises(ValueError):
+        small(gate='relu_bg', floor=True, hier_block=4)
+
+
+def _gate_net(gate, seed=0, x=None, q=0.9, **kw):
+    """Floor model with a gate, started. relu: scorer bias moved so that the
+    threshold 0 sits at quantile q of image x's scores; relu_bg: m set so."""
+    conf, net = small(seed=seed, floor=True, gate=gate, **kw)
+    conf.n_epoch = 10
+    net.floor_ready.fill_(True)
+    if x is not None:
+        with torch.no_grad():
+            z = net.score_grid(x).double().flatten()
+            t = float(torch.quantile(z, q)) if q <= 1 else float(z.max()) + 1.0
+            beta = float(net.log_beta.exp())
+            if gate == 'relu':
+                net.scorer.out.bias.sub_(t / beta)
+            else:
+                net.m.fill_((t - float(z.median())) / beta)
+    return conf, net
+
+
+def _gate_ref(net, x):
+    """Weights over the whole map, from the definition."""
+    z = net.scores(x, 0, net.G, 0, net.G)
+    if net.gate == 'relu':
+        return z, z.clamp(min=0)
+    t = z.detach().flatten().median() + net.log_beta.exp() * net.m
+    return z, (z - t).clamp(min=0)
+
+
+@pytest.mark.parametrize('gate', ['relu', 'relu_bg'])
+@pytest.mark.parametrize('q', [0.5, 0.9, 0.99])
+def test_P22a_weights_follow_the_gate_and_are_not_limited_to_one(gate, q):
+    x = image(3)
+    _, net = _gate_net(gate, x=x, q=q)
+    net.eval()
+    sel = net.select(x)
+    _, a = _gate_ref(net, x)
+    a = a.detach()
+    sup = np.stack(np.nonzero((a > 0).numpy()), 1)
+    assert np.array_equal(sel.rc, sup)
+    assert np.allclose(sel.a, a[sel.rc[:, 0], sel.rc[:, 1]].numpy(), atol=1e-9)
+    assert abs(sel.mass - float(a.sum())) < 1e-6 * max(1.0, float(a.sum()))
+    if q == 0.5:
+        assert sel.mass > 1.0                                # no total limit
+
+
+def test_P22b_relu_bg_reads_the_same_cells_when_every_score_shifts():
+    """A shift of every score (the scorer's bias): relu_bg keeps the same
+    support and weights; relu does not."""
+    x = image(4)
+    for gate, same in (('relu_bg', True), ('relu', False)):
+        _, net = _gate_net(gate, x=x, q=0.9)
+        net.eval()
+        s0 = net.select(x)
+        with torch.no_grad():
+            net.scorer.out.bias.add_(0.5 / float(net.log_beta.exp()) * 40)
+        s1 = net.select(x)
+        eq = np.array_equal(s0.rc, s1.rc) and np.allclose(s0.a, s1.a, atol=1e-6)
+        assert eq == same, gate
+
+
+@pytest.mark.parametrize('gate', ['relu', 'relu_bg'])
+def test_P22c_gradient_equals_autograd_through_the_whole_map(gate):
+    x = image(5)
+    _, net = _gate_net(gate, x=x, q=0.9)
+    net.train()
+    sel = net.select(x)
+    assert not sel.probe and len(sel.rc)
+    v = torch.randn(len(sel.A), dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+    net.zero_grad(set_to_none=True)
+    (net.weights(x, sel)[0] * v).sum().backward()
+    got = _grads(net)
+    net.zero_grad(set_to_none=True)
+    _, a = _gate_ref(net, x)
+    A = torch.zeros(len(sel.A), dtype=a.dtype).index_add(
+        0, torch.as_tensor(sel.cell_win), a[sel.rc[:, 0], sel.rc[:, 1]])
+    (A * v).sum().backward()
+    ref = _grads(net)
+    names = ['scorer.stem.weight', 'scorer.out.weight', 'scorer.out.bias', 'log_beta'] + (['m'] if gate == 'relu_bg' else [])
+    for n in names:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    if gate == 'relu_bg':
+        assert float(ref['m'].abs()) > 0
+
+
+@pytest.mark.parametrize('gate', ['relu', 'relu_bg'])
+def test_P22d_two_pass_gradient_equals_whole_graph(gate):
+    imgs = torch.stack([image(i) for i in range(3)])
+    conf, net = _gate_net(gate, x=imgs[0], q=0.8, enc_chunk=2)
+    net.train()
+    crit = IPSLoss(conf.eps)
+    lab = torch.tensor([0, 2, 4])
+    net.zero_grad(set_to_none=True)
+    sels = [net.select(x) for x in imgs]
+    logits = torch.stack([net.forward_one(x, s) for x, s in zip(imgs, sels)])
+    crit(logits, lab).backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    lg2, _ = net.step(imgs, lab, crit, train=True)
+    got = _grads(net)
+    assert torch.allclose(lg2, logits.detach(), atol=1e-12)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+@pytest.mark.parametrize('gate', ['relu', 'relu_bg'])
+def test_P22e_nothing_above_the_threshold_reads_nothing_and_probes_in_training(gate):
+    x = image(6)
+    _, net = _gate_net(gate, x=x, q=2.0)                      # threshold above the top cell
+    net.eval()
+    with torch.no_grad():
+        net.b.copy_(torch.arange(5, dtype=torch.float64))
+    sel = net.select(x)
+    assert len(sel.win_rc) == 0 and sel.mass == 0.0
+    assert torch.equal(net.forward_one(x, sel).detach(), net.b.detach())
+    assert net.predict_fast(x) == (4, 0)
+    net.train()
+    sel = net.select(x)
+    assert sel.probe and len(sel.win_rc) == 1 and sel.mass == 0.0
+
+
+@pytest.mark.parametrize('gate', ['relu', 'relu_bg'])
+def test_P22f_stopping_never_changes_the_prediction(gate):
+    for q in (0.5, 0.9, 0.99):
+        for i in range(4):
+            x = image(20 + i)
+            _, net = _gate_net(gate, seed=i, x=x, q=q)
+            net.eval()
+            assert net.predict_fast(x)[0] == int(net.forward_one(x).argmax())
+
+
+def test_P22g_relu_bg_start_sets_the_margin_not_the_bias():
+    conf, net = small(floor=True, gate='relu_bg', floor_from=0.0)
+    conf.n_epoch = 10
+    net.train()
+    b0 = net.scorer.out.bias.clone()
+    taus = []
+    for i in range(16):
+        x = image(40 + i)
+        z = net.score_grid(x).double().flatten()
+        taus.append(sparsemax_tau(z) - float(z.median()))
+        net.select(x)
+    assert bool(net.floor_ready) and torch.equal(net.scorer.out.bias, b0)
+    assert abs(float(net.log_beta.exp() * net.m) - float(np.median(taus))) < 1e-6
+
+
+@pytest.mark.parametrize('gate', ['relu', 'relu_bg'])
+def test_P22h_time_guard_keeps_the_threshold(gate):
+    """max_windows hit: the heaviest windows kept, their cells' weights
+    unchanged (no total to restore, unlike sparsemax)."""
+    x = image(7)
+    _, full = _gate_net(gate, x=x, q=0.5)
+    full.eval()
+    sf = full.select(x)
+    assert len(sf.win_rc) > 3
+    _, net = _gate_net(gate, x=x, q=0.5, max_windows=3)
+    net.eval()
+    s = net.select(x)
+    assert s.capped and len(s.win_rc) == 3 and abs(s.tau - sf.tau) < 1e-12
+    assert np.allclose(s.A, sf.A[:3], atol=1e-9)
