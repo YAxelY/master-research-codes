@@ -304,3 +304,19 @@ def test_Q11_stop_is_the_first_prefix_where_the_rule_holds(seed):
         if j < s.n_order:
             ce = s.cells[j]
             read[ce[:, 0], ce[:, 1]] = True
+
+
+def test_Q12_head_accepts_inputs_on_another_device_and_dtype():
+    """The stop builds its counts on the CPU in float64 while the parameters
+    may be on the GPU (probe-count failed on Kaggle on 2026-12-16): the head
+    moves its parameters to the input, so float32 parameters with float64
+    inputs give float64 results equal to the float64 model's."""
+    _, net = small()
+    net32 = CountNet(net.conf, torch.device('cpu'))               # float32 parameters
+    net32.load_state_dict({k: v.float() for k, v in net.state_dict().items()})
+    N = torch.tensor([0.3], dtype=torch.float64)
+    h = net32.severity(N)
+    assert h.dtype == torch.float64
+    assert torch.allclose(h, net.severity(N), atol=1e-6)
+    assert net32.log_probs(h).dtype == torch.float64
+    assert net32.grade_of(float(h)) == net.grade_of(float(h))

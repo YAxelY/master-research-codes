@@ -206,7 +206,7 @@ class CountNet(nn.Module):
 
     def severity(self, N):
         """h from counts N (..., T)."""
-        uvr = self.phi_params().to(N.dtype)
+        uvr = self.phi_params().to(N)                    # device and dtype of N (the stop works on the CPU)
         return (uvr[:, 0] * N + uvr[:, 1] * torch.log1p(N) + uvr[:, 2] * (1 - torch.exp(-N))).sum(-1)
 
     def slopes(self, N):
@@ -219,7 +219,7 @@ class CountNet(nn.Module):
 
     def log_probs(self, h):
         """log P(grade = g | h), (..., C)."""
-        th = self.thetas().to(h.dtype)
+        th = self.thetas().to(h)
         Fc = torch.sigmoid(th - h.unsqueeze(-1))             # P(grade <= g), g < C - 1
         one = torch.ones_like(Fc[..., :1])
         zero = torch.zeros_like(Fc[..., :1])
@@ -401,11 +401,11 @@ class CountNet(nn.Module):
         if not train:
             with torch.no_grad():
                 lp = self.log_probs(self.severity(Ns))
-                return lp.float(), -lp[torch.arange(len(imgs)), labels.to(lp.device)].mean()
+                return lp.float(), -lp[torch.arange(len(imgs), device=lp.device), labels.to(lp.device)].mean()
         Nl = Ns.clone().requires_grad_(True)
         lp = self.log_probs(self.severity(Nl))
         B = len(imgs)
-        nll = -lp[torch.arange(B), labels.to(lp.device)].mean()
+        nll = -lp[torch.arange(B, device=lp.device), labels.to(lp.device)].mean()
         nll.backward()                                  # head parameters and dL/dN
         gN = Nl.grad.detach()                           # (B, T)
         cal_tot = 0.0
