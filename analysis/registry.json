@@ -224,5 +224,18 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-count": {
+    "description": "design v4 probe 1: CountNet (lesion counts, scanner priors, verifier on the windows that could change the grade, stop by Bennett's bound, alpha 0.01) on the synthetic spots, against the v3 floor model of the same run; shifts, alpha curve, selection time at 512, 2048, 3584 px",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_count.py",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }
