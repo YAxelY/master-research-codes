@@ -318,3 +318,20 @@ def test_push_outcome_reads_the_words_not_only_the_exit_code(capsys):
     assert launch.push_outcome('c', crashed) == 1
     err = capsys.readouterr().err
     assert 'b: PUSH FAILED' in err and 'c: PUSH FAILED' in err and 'a:' not in err
+
+
+def test_every_registered_analysis_script_is_in_the_analysis_notebook():
+    """Each analysis/*.py a registry command runs, and each local module it
+    imports, is embedded in the analysis notebook (probe-count failed on
+    Kaggle on 2026-12-16 because analysis/probe_count.py was not)."""
+    build = load('build_notebook', REPO / 'tools' / 'build_notebook.py')
+    files = set(build.ANALYSIS_FILES)
+    reg = json.loads((REPO / 'analysis' / 'registry.json').read_text())
+    for name, spec in reg.items():
+        for part in spec['command']:
+            if isinstance(part, str) and part.startswith('analysis/') and part.endswith('.py'):
+                assert part in files, f"{name}: {part} not in ANALYSIS_FILES"
+                src = (REPO / part).read_text()
+                for mod in ('probe_common', 'probe_lib', 'probe_support', 'probe_refute', 'probe_count'):
+                    if f"from {mod} import" in src or f"import {mod}" in src:
+                        assert f"analysis/{mod}.py" in files, f"{part} imports {mod}"
