@@ -79,6 +79,7 @@ def test_Q3_head_is_monotone():
         _, net = small(seed=seed, n_types=2)
         with torch.no_grad():
             net.phi_raw.normal_(0, 1.5)
+            net.phi_rate.normal_(0, 1.5)
             net.theta0.normal_(0, 2)
             net.dtheta.normal_(0, 1.5)
         h = torch.linspace(-5, 30, 2001, dtype=torch.float64)
@@ -259,9 +260,10 @@ def test_Q10_stop_prefix_and_time_guard():
 
 def _stop_rule(net, N, V, mu):
     """The stop rule written out (specification)."""
-    d = net.alpha / (2 * net.T)
-    lo = [max(N[t] - bennett_dev(V[t], d), N[t] - mu[t]) for t in range(net.T)]
-    hi = [N[t] + bennett_dev(V[t], d) for t in range(net.T)]
+    K = net.K                                        # one count per type and region
+    d = net.alpha / (2 * K)
+    lo = [max(N[t] - bennett_dev(V[t], d), N[t] - mu[t]) for t in range(K)]
+    hi = [N[t] + bennett_dev(V[t], d) for t in range(K)]
     g = [net.grade_of(float(net.severity(torch.tensor(v, dtype=torch.float64)))) for v in (lo, hi)]
     return g[0] == g[1]
 
@@ -280,26 +282,35 @@ def test_Q6c_stop_rule_matches_its_specification():
     assert 0 < agree < 300                           # both outcomes reached
 
 
+def _by_region(net, a):
+    """(T, G, G) or (T, n) over the unread mask -> (K,), from the definition."""
+    G, n = net.G, net.n_reg
+    h = G // n
+    return np.array([a[t, (r // n) * h:(r // n + 1) * h, (r % n) * h:(r % n + 1) * h].sum()
+                     for t in range(net.T) for r in range(net.R)])
+
+
+@pytest.mark.parametrize('regions', [1, 2])
 @pytest.mark.parametrize('seed', [0, 1, 2])
-def test_Q11_stop_is_the_first_prefix_where_the_rule_holds(seed):
+def test_Q11_stop_is_the_first_prefix_where_the_rule_holds(seed, regions):
     """Counts recomputed from the record for every prefix of the read order:
     the rule fails before the stop and holds at it."""
-    _, net = small(seed=seed, enc_chunk=2)
+    _, net = small(seed=seed, enc_chunk=2, regions=regions)
     set_prior_bias(net, -3.0)
     net.eval()
     x = image(10 + seed)
     with torch.no_grad():                            # a grade boundary near the expected count
-        N0 = net.prior(x).flatten(1).sum(1)
+        N0 = torch.as_tensor(net.region_sum(net.prior(x).numpy()))
         net.theta0.fill_(float(net.severity(N0 + 0.3)))
     s = net.select(x)
     assert not s.capped and s.n_order > 0
     p, q = s.p, s.q
     read = np.zeros((net.G, net.G), bool)
     for j in range(s.n_order + 1):
-        N = np.where(read[None], q, p).reshape(net.T, -1).sum(1)
-        un = ~read
-        V = (p * (1 - p))[:, un].sum(1)
-        mu = p[:, un].sum(1)
+        N = _by_region(net, np.where(read[None], q, p))
+        un = (~read)[None]
+        V = _by_region(net, p * (1 - p) * un)
+        mu = _by_region(net, p * un)
         assert _stop_rule(net, N, V, mu) == (j == s.n_order), j
         if j < s.n_order:
             ce = s.cells[j]
@@ -349,3 +360,163 @@ def test_Q13_options_keep_the_two_pass_gradient_exact_and_the_prior(mult, norm):
         assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
     w = sels[0].wcal[sels[0].read]
     assert (w.min() >= (1.0 if norm == 'sum' else 1.0 / net.G ** 2) - 1e-12)
+
+
+# ---------------------------------------------------------------- Q14 regions
+@pytest.mark.parametrize('train', [False, True])
+def test_Q14a_region_counts_follow_their_definition(train):
+    """regions = 2, T = 2: N[t R + r] = sum over the cells of region r of q
+    (read) or p (unread), for type t; the graph's N agrees; summed over the
+    regions it is the per-type count."""
+    _, net = small(n_types=2, regions=2, rho=0.3 if train else 0.0, max_windows=6)
+    set_prior_bias(net, -2.0)
+    net.train(train)
+    x = image(2)
+    s = net.select(x)
+    assert net.K == 8 and s.N.shape == (8,)
+    G, h = net.G, net.G // 2
+    v = np.where(s.read[None], s.q, s.p)
+    ref = np.array([v[t, (r // 2) * h:(r // 2 + 1) * h, (r % 2) * h:(r % 2 + 1) * h].sum()
+                    for t in range(2) for r in range(4)])
+    assert np.allclose(s.N, ref, atol=1e-10)
+    with torch.no_grad():
+        N, _ = net.counts_graph(x, s)
+    assert np.allclose(s.N, N.numpy(), atol=1e-10)
+    assert np.allclose(s.N.reshape(2, 4).sum(1), v.reshape(2, -1).sum(1), atol=1e-10)
+
+
+@pytest.mark.parametrize('bias', [-4.0, -1.0])
+def test_Q14b_two_pass_gradient_with_regions(bias):
+    _, net = small(n_types=2, regions=2, rho=0.4, enc_chunk=2, max_windows=5)
+    set_prior_bias(net, bias)
+    with torch.no_grad():
+        net.phi_raw.normal_()                       # types and terms with different weights
+    net.train()
+    imgs = torch.stack([image(i) for i in range(3)])
+    lab = torch.tensor([0, 2, 4])
+    net.reseed(7)
+    sels = [net.select(x) for x in imgs]
+    net.zero_grad(set_to_none=True)
+    ref_loss = net.loss_reference(imgs, lab, sels)
+    ref_loss.backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    net.reseed(7)
+    _, loss = net.step(imgs, lab, train=True)
+    got = _grads(net)
+    assert abs(float(loss) - float(ref_loss)) < 1e-9
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+def test_Q14c_stop_with_regions_errs_less_often_than_alpha():
+    """As Q6b with K = 4 counts (regions = 2): the unread cells of each region
+    are independent Bernoulli(p); the grade rarely differs where stop_ok holds."""
+    _, net = small(alpha=0.05, regions=2)
+    with torch.no_grad():
+        net.theta0.fill_(1.0)
+        net.dtheta.fill_(0.0)
+    rng = np.random.default_rng(2)
+    worst, n_ok = 0.0, 0
+    for case in range(300):
+        ps = [rng.uniform(0, 1, int(rng.integers(5, 100))) ** rng.uniform(1, 8) for _ in range(4)]
+        known = rng.uniform(0, 2, 4) * (rng.uniform(size=4) < 0.5)
+        N = known + np.array([p.sum() for p in ps])
+        V = np.array([(p * (1 - p)).sum() for p in ps])
+        if not net.stop_ok(N, V, np.array([p.sum() for p in ps])):
+            continue
+        n_ok += 1
+        g0 = net.grade_of(float(net.severity(torch.as_tensor(N))))
+        X = np.stack([(rng.uniform(size=(2000, len(p))) < p).sum(1) for p in ps], 1) + known
+        lp = net.log_probs(net.severity(torch.as_tensor(X, dtype=torch.float64)))
+        worst = max(worst, float((lp.argmax(-1) != g0).double().mean()))
+    assert n_ok > 30
+    assert worst <= net.alpha + 0.02, worst
+
+
+def test_Q14f_severity_is_the_sum_of_each_types_phi_over_its_regions():
+    _, net = small(n_types=2, regions=2)
+    with torch.no_grad():
+        net.phi_raw.copy_(torch.tensor([[2.0, -3.0, 0.5], [-1.0, 1.5, -2.0]]))
+        net.phi_rate.copy_(torch.tensor([1.7, -0.4]))
+    N = torch.rand(5, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(0)) * 3
+    uvr = torch.nn.functional.softplus(net.phi_raw).double()
+    rate = torch.nn.functional.softplus(net.phi_rate).double()
+    ref = 0.0
+    for t in range(2):
+        for r in range(4):
+            n = N[:, t * 4 + r]
+            ref = ref + uvr[t, 0] * n + uvr[t, 1] * torch.log1p(n) + uvr[t, 2] * (1 - torch.exp(-rate[t] * n))
+    assert torch.allclose(net.severity(N), ref, atol=1e-12)
+    # slopes: the derivative of each count's term
+    Nr = N[0].clone().requires_grad_(True)
+    net.severity(Nr).backward()
+    assert np.allclose(net.slopes(N[0].numpy()), Nr.grad.numpy(), atol=1e-10)
+
+
+def test_Q14d_spread_lesions_weigh_more_with_a_concave_head():
+    """With phi concave (u = 0), 4 lesions in 4 regions give a larger severity
+    than 4 lesions in one region; with phi linear (v = r = 0) they are equal."""
+    _, net = small(regions=2)
+    big = 20.0
+    with torch.no_grad():
+        net.phi_raw.copy_(torch.tensor([[-big, 0.0, 0.0]]))
+    spread = net.severity(torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float64))
+    one = net.severity(torch.tensor([4.0, 0.0, 0.0, 0.0], dtype=torch.float64))
+    assert float(spread) > float(one) + 0.5
+    with torch.no_grad():
+        net.phi_raw.copy_(torch.tensor([[0.0, -big, -big]]))
+    spread = net.severity(torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float64))
+    one = net.severity(torch.tensor([4.0, 0.0, 0.0, 0.0], dtype=torch.float64))
+    assert abs(float(spread) - float(one)) < 1e-6
+
+
+def test_Q14e_region_count_must_divide_the_grid():
+    with pytest.raises(ValueError):
+        small(regions=3)                            # G = 16
+
+
+# ---------------------------------------------------------------- Q15 head fit
+def test_Q15_fit_head_recovers_a_grading_rule_and_leaves_the_networks():
+    """Counts N, grade = number of thresholds 0.3, 0.9, 1.5, 2.1 below N
+    (counts at 0.6 per lesion, as in probe-count-v2): after fit_head
+    (thresholds only) the head grades at least 95 % right, the thresholds are
+    increasing, and phi and the networks do not change."""
+    _, net = small(head_fit=True)
+    rng = np.random.default_rng(0)
+    n = rng.integers(0, 5, 2000)
+    N = np.clip(0.6 * n + rng.normal(0, 0.08, len(n)), 0, None)
+    net._fit = [(np.array([v]), int(y)) for v, y in zip(N, n)]
+    before = {k: v.clone() for k, v in net.state_dict().items()
+              if not k.startswith(('theta0', 'dtheta'))}
+    Nt = torch.as_tensor(N, dtype=torch.float64).view(-1, 1)
+    acc0 = float((net.log_probs(net.severity(Nt)).argmax(-1).numpy() == n).mean())
+    net.fit_head()
+    acc = float((net.log_probs(net.severity(Nt)).argmax(-1).numpy() == n).mean())
+    assert acc >= 0.95 and acc > acc0, (acc0, acc)
+    assert (np.diff(net.thetas().detach().numpy()) > 0).all()
+    for k, v in net.state_dict().items():
+        if k in before:
+            assert torch.equal(v, before[k]), k
+    assert net._fit == [] and net.fit_head() is None
+
+
+def test_Q15b_step_records_counts_only_when_head_fit_is_on():
+    for on in (False, True):
+        _, net = small(head_fit=on, max_windows=2)
+        net.train()
+        net.step(torch.stack([image(0), image(1)]), torch.tensor([0, 1]), train=True)
+        assert len(net._fit) == (2 if on else 0)
+
+
+def test_Q14g_a_fast_saturating_head_counts_occupied_regions():
+    """With only the saturating term and a large rate, the severity of region
+    counts at 0.6 per lesion grades the number of occupied regions: 3 lesions
+    in each of 2 regions < 1 lesion in each of 3 regions (the quadrant task)."""
+    _, net = small(regions=2)
+    with torch.no_grad():
+        net.phi_raw.copy_(torch.tensor([[-30.0, -30.0, 0.0]]))
+        net.phi_rate.fill_(8.0)
+    two = net.severity(torch.tensor([1.8, 1.8, 0.0, 0.0], dtype=torch.float64))
+    three = net.severity(torch.tensor([0.6, 0.6, 0.6, 0.0], dtype=torch.float64))
+    assert float(three) > float(two) + 0.5 * float(net.phi_params()[0, 2])

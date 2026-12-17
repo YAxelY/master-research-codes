@@ -132,9 +132,18 @@ def n_class_of(task):
 # ------------------------------------------------------------------ models
 SUP_VARIANTS = {'sup': dict(null_cell=True),            # null entry (§3a, §3d)
                 'sup_floor': dict(floor=True)}            # floor (§3e)
+# design v4 (CountNet): settings of probe-count-v2 with the head fitted after
+# each epoch; one count per image or one per quadrant (regions = 2)
+COUNT_VARIANTS = {'count': dict(logit_mult=100.0, cal_norm='sum', head_fit=True),
+                  'count_r2': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, regions=2)}
 
 
 def build(kind, n_class, variant='sup'):
+    if kind == 'count':
+        from probe_count import count_conf
+        from ips_suite.models.count import CountNet
+        c = count_conf(S, n_class=n_class, **COUNT_VARIANTS[variant])
+        return c, CountNet(c, device)
     if kind == 'sup':
         c = sup_conf(S, **SUP_VARIANTS[variant])
     else:
@@ -145,8 +154,12 @@ def build(kind, n_class, variant='sup'):
     return c, build_model(c, device)
 
 
-def windows_of_model(net, kind, img):
-    """Top-left px and side of what the model looked at in this image."""
+def windows_of_model(net, kind, img, sel=None):
+    """Top-left px and side of what the model looked at in this image
+    (CountNet: sel, the record of its last step, if given)."""
+    if kind == 'count':
+        sel = sel if sel is not None else net.select(img)
+        return sel.win_rc[:sel.n_order] * net.cell, net.k * net.cell, sel.n_order
     if kind == 'sup':
         sel = net.select(img)
         return sel.win_rc * net.cell, net.p, len(sel.win_rc)
@@ -172,7 +185,7 @@ def train_eval(kind, task, tr, te, epochs, seed=0, log=print, variant='sup'):
     set_seed(seed)
     nc = n_class_of(task)
     conf, net = build(kind, nc, variant)
-    if kind == 'sup':
+    if kind in ('sup', 'count'):
         conf.n_epoch = epochs
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.1)
     crit = IPSLoss()
@@ -180,7 +193,7 @@ def train_eval(kind, task, tr, te, epochs, seed=0, log=print, variant='sup'):
     n_step_epoch, it = -(-len(tr) // B), 0
     for ep in range(epochs):
         net.train()
-        if kind == 'sup':
+        if kind in ('sup', 'count'):
             net.reseed(seed * 1000 + ep)
             net.set_epoch(ep)
         perm = np.random.default_rng(seed + ep).permutation(len(tr))
@@ -194,14 +207,18 @@ def train_eval(kind, task, tr, te, epochs, seed=0, log=print, variant='sup'):
             # the suite's schedule (original IPS code): warm-up over 20 % of the
             # epochs (10 of 50 in the suite), then cosine to 0.1 % of the peak
             adjust_learning_rate(0.2 * epochs, epochs, 1e-4, opt, n_step_epoch, it)
-            if kind == 'sup':
+            if kind == 'count':
+                _, loss = net.step(imgs, lab, train=True)
+            elif kind == 'sup':
                 _, loss = net.step(imgs, lab, crit, train=True)
             else:
                 _, loss = ips_batch(net, imgs if net.loading == 'lazy' else imgs.to(device), lab, crit, True)
             opt.step()
             tot += float(loss) * len(idx)
-        if kind == 'sup':
+        if kind in ('sup', 'count'):
             net.pop_log()
+        if kind == 'count' and net.head_fit:
+            net.fit_head()
         ev = evaluate(net, kind, te[:200], nc)
         hist.append({'epoch': ep + 1, 'loss': tot / len(perm), 's': time.perf_counter() - t0,
                      'val_accuracy': ev['accuracy'], 'val_kappa': ev['kappa'],
@@ -222,15 +239,17 @@ def evaluate(net, kind, data, nc):
         chunk = data[s:s + 16]
         imgs = torch.stack([rgb(d[0]) for d in chunk])
         lab = torch.tensor([d[1] for d in chunk], device=device)
-        if kind == 'sup':
+        if kind == 'count':
+            logits, _ = net.step(imgs, lab, train=False)
+        elif kind == 'sup':
             logits, _ = net.step(imgs, lab, crit, train=False)
         else:
             logits, _ = ips_batch(net, imgs if net.loading == 'lazy' else imgs.to(device), lab, crit, False)
-        for d, lg, x in zip(chunk, logits, imgs):
+        for j, (d, lg, x) in enumerate(zip(chunk, logits, imgs)):
             y.append(d[1])
             p.append(int(lg.argmax()))
-            tl, side, n = windows_of_model(net, kind, x if kind == 'sup' or net.loading == 'lazy'
-                                           else x.to(device))
+            tl, side, n = windows_of_model(net, kind, x if kind in ('sup', 'count') or net.loading == 'lazy'
+                                           else x.to(device), net.last[j] if kind == 'count' else None)
             nwin.append(n)
             for cy, cx, _, kd in d[2]:
                 inside = bool(len(tl) and ((tl[:, 0] <= cy) & (cy < tl[:, 0] + side)
@@ -252,7 +271,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--tasks', default=','.join(TASKS))
     ap.add_argument('--models', default='sup,ips_orig',
-                    help="among " + ', '.join(list(SUP_VARIANTS) + ['ips_orig']))
+                    help="among " + ', '.join(list(SUP_VARIANTS) + list(COUNT_VARIANTS) + ['ips_orig']))
     ap.add_argument('--smoke', action='store_true', help="CPU test: tiny sizes")
     a = ap.parse_args()
     out = Path(a.out)
@@ -270,7 +289,8 @@ def main():
         tr, te = data[:n_tr], data[n_tr:]
         res['tasks'][task] = {}
         for kind in a.models.split(','):
-            ev, hist = train_eval('ips' if kind == 'ips_orig' else 'sup', task, tr, te, epochs,
+            family = 'ips' if kind == 'ips_orig' else 'count' if kind in COUNT_VARIANTS else 'sup'
+            ev, hist = train_eval(family, task, tr, te, epochs,
                                   variant=kind if kind != 'ips_orig' else 'sup')
             res['tasks'][task][kind] = {'test': ev, 'history': hist}
             print('R', task, kind, {k: v for k, v in ev.items() if k != 'confusion'}, flush=True)

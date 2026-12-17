@@ -253,5 +253,38 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-count-v3": {
+    "description": "design v4 probe 1, version 3: CountNet with the grade head fixed, thresholds fitted after each epoch (fit) or the head's own learning rate x100 (hlr); counts per image; shifts, alpha curve, selection time",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_count.py",
+      "--variants",
+      "fit,hlr",
+      "--no-floor",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
+  },
+  "probe-refute-count": {
+    "description": "falsification suite (design v4 \u00a75a, \u00a78a): CountNet with one count per image (count) and per quadrant (count_r2), thresholds fitted, on the count and quadrant tasks",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_refute.py",
+      "--tasks",
+      "count,quadrant",
+      "--models",
+      "count,count_r2",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

@@ -13,13 +13,17 @@ if it could change the grade (P3).
    moves the severity).
 3. Verifier (ResNet-18 up to layer2, stride 8, then 1x1 to T) on the window
    (k x k cells) with a halo: posterior q_it for every cell of the window.
-4. Count N_t = sum_read q + sum_unread p; severity h = sum_t phi_t(N_t),
-   phi_t(N) = u N + v log(1 + N) + r (1 - exp(-N)), u, v, r >= 0; grade by
+4. Count N_tr = sum_read q + sum_unread p over the cells of region r (the
+   image cut into n x n regions, option `regions`, default 1: one count per
+   type); severity h = sum_t sum_r phi_t(N_tr), the same phi_t in every
+   region (concave phi: lesions spread over regions weigh more than the same
+   number in one region, as in the 4-2-1 rule of the ICDR scale),
+   phi_t(N) = u N + v log(1 + N) + r (1 - exp(-s N)), u, v, r, s >= 0; grade by
    the cumulative link P(grade <= g) = sigmoid(theta_g - h), theta increasing.
 5. Stop: under the scanner, the unread cells add independent Bernoulli(p)
    terms. Bennett's inequality (|X - p| <= 1) bounds each type's deviation
-   with probability 1 - alpha / (2T) per tail; since h is increasing in every
-   N_t, the grade is fixed when it is the same at both ends of the h range.
+   with probability 1 - alpha / (2K) per tail (K = T x regions counts);
+   since h is increasing in every count, the grade is fixed when it is the same at both ends of the h range.
    Reading stops at the first window after which this holds (or at the time
    guard max_windows, logged).
 
@@ -123,6 +127,20 @@ class CountNet(nn.Module):
         if self.G < self.k:
             raise ValueError("image smaller than one window")
         self.T = int(conf.get('n_types', 1))
+        self.n_reg = int(conf.get('regions', 1))         # regions per side
+        if self.n_reg < 1 or self.G % self.n_reg:
+            raise ValueError("regions must divide the cell grid")
+        self.R = self.n_reg * self.n_reg
+        self.K = self.T * self.R                         # counts, index t * R + r
+        ii = np.arange(self.G) * self.n_reg // self.G
+        self.reg = (ii[:, None] * self.n_reg + ii[None, :]).astype(np.int64)    # (G, G) region of each cell
+        self.register_buffer('reg_onehot', F.one_hot(torch.as_tensor(self.reg.ravel()), self.R).double(),
+                             persistent=False)               # (G*G, R)
+        self._oh_np = self.reg_onehot.numpy()
+        # thresholds fitted by maximum likelihood after each epoch (fit_head),
+        # on top of their gradient steps: they move by about lr per Adam step,
+        # too slowly to follow the counts (probe-count-v2, 2026-12-17)
+        self.head_fit = bool(conf.get('head_fit', False))
         self.alpha = float(conf.get('alpha', 0.01))
         self.rho = float(conf.get('rho', 0.05))
         self.max_windows = int(conf.get('max_windows', 64) or 0) or None
@@ -150,11 +168,17 @@ class CountNet(nn.Module):
             self.verifier.out.weight.div_(self.logit_mult)
         # severity phi_t(N) = u N + v log(1 + N) + r (1 - exp(-N)), via softplus
         self.phi_raw = nn.Parameter(torch.zeros(self.T, 3))
+        # saturation rate s of the last term, r (1 - exp(-s N)), s = softplus,
+        # 1 at the start: with s large a region counts as "holds lesions or
+        # not" (quadrant rules); with s = 1 alone, 3 lesions in 2 regions and
+        # 1 in 3 regions give the same severity
+        self.phi_rate = nn.Parameter(torch.full((self.T,), math.log(math.e - 1.0)))
         # thresholds theta_0 < theta_1 < ...: theta_0 + cumulative softplus
         self.theta0 = nn.Parameter(torch.tensor(0.5))
         self.dtheta = nn.Parameter(torch.zeros(self.n_class - 2))
         self._gen = torch.Generator().manual_seed(int(conf.get('seed', 0)))
         self._log, self.last = [], []
+        self._fit = []                                  # (N, label) of the training images, for fit_head
         self.to(device)
 
     # -------------------------------------------------------------- plumbing
@@ -212,17 +236,59 @@ class CountNet(nn.Module):
 
     # ---------------------------------------------------------------- head
     def phi_params(self):
-        return F.softplus(self.phi_raw)                  # (T, 3): u, v, r
+        """(K, 4): u, v, r, s of each count (a type's values repeated over its regions)."""
+        P = torch.cat([F.softplus(self.phi_raw), F.softplus(self.phi_rate).unsqueeze(1)], 1)
+        return P.repeat_interleave(self.R, 0)
+
+    def head_parameters(self):
+        return [self.phi_raw, self.phi_rate, self.theta0, self.dtheta]
 
     def severity(self, N):
-        """h from counts N (..., T)."""
+        """h from counts N (..., K)."""
         uvr = self.phi_params().to(N)                    # device and dtype of N (the stop works on the CPU)
-        return (uvr[:, 0] * N + uvr[:, 1] * torch.log1p(N) + uvr[:, 2] * (1 - torch.exp(-N))).sum(-1)
+        return (uvr[:, 0] * N + uvr[:, 1] * torch.log1p(N)
+                + uvr[:, 2] * (1 - torch.exp(-uvr[:, 3] * N))).sum(-1)
+
+    def region_sum(self, x):
+        """(T, G, G) numpy -> (K,) sums over the cells of each region."""
+        return (x.reshape(self.T, -1) @ self._oh_np).reshape(-1)
+
+    def cell_values(self, v):
+        """(K,) per count -> (T, G, G): the value of each cell's count."""
+        return np.asarray(v).reshape(self.T, self.R)[:, self.reg]
+
+    def fit_head(self, iters=100):
+        """Fit the thresholds to the severities of the training images seen
+        since the last call, by maximum likelihood (L-BFGS), phi and the
+        networks fixed. Only the thresholds: fitting phi too, on counts that
+        do not yet separate the grades (early epochs), sets phi to about 0,
+        the severity becomes constant, dL/dN vanishes and the networks stop
+        learning (CPU check, 2026-12-17). Since h is increasing in N, any cut
+        points on the count are reachable by the thresholds alone."""
+        if not self._fit:
+            return None
+        N = torch.as_tensor(np.stack([f[0] for f in self._fit]), dtype=torch.float64, device=self.device)
+        y = torch.as_tensor([f[1] for f in self._fit], device=self.device)
+        self._fit = []
+        ps = [self.theta0, self.dtheta]
+        with torch.no_grad():
+            h = self.severity(N)
+        opt = torch.optim.LBFGS(ps, lr=1.0, max_iter=iters, line_search_fn='strong_wolfe')
+
+        def closure():
+            opt.zero_grad()
+            nll = -self.log_probs(h)[torch.arange(len(y), device=N.device), y].mean()
+            nll.backward()
+            return nll
+        nll = float(opt.step(closure))
+        for q in ps:
+            q.grad = None
+        return nll
 
     def slopes(self, N):
         uvr = self.phi_params().detach().double().cpu().numpy()
         N = np.asarray(N, float)
-        return uvr[:, 0] + uvr[:, 1] / (1 + N) + uvr[:, 2] * np.exp(-N)
+        return uvr[:, 0] + uvr[:, 1] / (1 + N) + uvr[:, 2] * uvr[:, 3] * np.exp(-uvr[:, 3] * N)
 
     def thetas(self):
         return torch.cat([self.theta0.view(1), self.theta0 + torch.cumsum(F.softplus(self.dtheta), 0)])
@@ -246,9 +312,8 @@ class CountNet(nn.Module):
         the uncovered cell of largest value of information. Returns
         (win_rc (W, 2), cells (list of (n_i, 2) arrays newly covered))."""
         T, G, k = self.T, self.G, self.k
-        N0 = p.reshape(T, -1).sum(1)
-        w = self.slopes(N0)
-        voi = (w[:, None, None] * p * (1 - p)).sum(0)
+        w = self.cell_values(self.slopes(self.region_sum(p)))       # (T, G, G)
+        voi = (w * p * (1 - p)).sum(0)
         covered = np.zeros((G, G), bool)
         win_rc, cells = [], []
         limit = self.max_windows or G * G
@@ -269,11 +334,12 @@ class CountNet(nn.Module):
 
     def stop_ok(self, N, Vt, mu_un):
         """True when, with probability >= 1 - alpha under the scanner, the
-        unread cells cannot change the grade. N (T,) current count, Vt (T,)
-        variance of the unread cells, mu_un (T,) their prior mass."""
-        d = self.alpha / (2 * self.T)
-        lo, hi = np.empty(self.T), np.empty(self.T)
-        for t in range(self.T):
+        unread cells cannot change the grade. N (K,) current counts, Vt (K,)
+        variance of the unread cells, mu_un (K,) their prior mass."""
+        K = len(N)
+        d = self.alpha / (2 * K)
+        lo, hi = np.empty(K), np.empty(K)
+        for t in range(K):
             dev = bennett_dev(float(Vt[t]), d)
             lo[t] = max(N[t] - dev, N[t] - mu_un[t])
             hi[t] = N[t] + dev
@@ -303,9 +369,10 @@ class CountNet(nn.Module):
         q = np.zeros_like(p)
         read = np.zeros((G, G), bool)
         pv = p * (1 - p)
-        N = p.reshape(T, -1).sum(1)
-        Vt = pv.reshape(T, -1).sum(1)
+        N = self.region_sum(p)
+        Vt = self.region_sum(pv)
         mu = N.copy()
+        R = self.R
         n_read, stopped = len(win_rc), read_all
         if not read_all and self.stop_ok(N, Vt, mu):
             n_read, stopped = 0, True
@@ -319,9 +386,10 @@ class CountNet(nn.Module):
                 if len(ce):
                     q[:, ce[:, 0], ce[:, 1]] = qc[m][:, ce[:, 0] - r, ce[:, 1] - c]
                     pc = p[:, ce[:, 0], ce[:, 1]]
-                    N += q[:, ce[:, 0], ce[:, 1]].sum(1) - pc.sum(1)
-                    Vt -= (pc * (1 - pc)).sum(1)
-                    mu -= pc.sum(1)
+                    idx = (np.arange(T)[:, None] * R + self.reg[ce[:, 0], ce[:, 1]][None]).ravel()
+                    np.add.at(N, idx, (q[:, ce[:, 0], ce[:, 1]] - pc).ravel())
+                    np.add.at(Vt, idx, -(pc * (1 - pc)).ravel())
+                    np.add.at(mu, idx, -pc.ravel())
                 if not read_all and self.stop_ok(N, np.maximum(Vt, 0), np.maximum(mu, 0)):
                     hit = j + m + 1
                     break
@@ -364,7 +432,7 @@ class CountNet(nn.Module):
                 wcal[ce[:, 0], ce[:, 1]] = 1.0
         for ce in cal_cells:
             wcal[ce[:, 0], ce[:, 1]] = 1.0 / self.rho
-        Nfin = np.where(read[None], q, p).reshape(T, -1).sum(1)
+        Nfin = self.region_sum(np.where(read[None], q, p))
         sel = SimpleNamespace(p=p, q=q, read=read, win_rc=all_rc, cells=all_cells,
                               n_order=len(win_rc), n_cal=len(cal_rc), N=Nfin, wcal=wcal / (G * G if self.cal_norm == 'mean' else 1.0),
                               capped=capped)
@@ -378,7 +446,8 @@ class CountNet(nn.Module):
         """N (T,) and the calibration term, one graph (reference)."""
         p = self.prior(img)                                           # (T, G, G), grad
         rd = torch.as_tensor(sel.read, device=self.device)
-        N = torch.where(rd.unsqueeze(0), torch.zeros_like(p), p).flatten(1).sum(1)
+        oh = self.reg_onehot.to(p.dtype)
+        N = (torch.where(rd.unsqueeze(0), torch.zeros_like(p), p).flatten(1) @ oh).flatten()
         cal = p.new_zeros(())
         if len(sel.win_rc):
             q = torch.cat([self.verify(img, sel.win_rc[s:s + self.enc_chunk])
@@ -388,7 +457,7 @@ class CountNet(nn.Module):
                 if len(ce):
                     qq = q[m][:, ce[:, 0] - r, ce[:, 1] - c]
                     pp = p[:, ce[:, 0], ce[:, 1]]
-                    N = N + qq.sum(1)
+                    N = N + (qq @ oh[ce[:, 0] * self.G + ce[:, 1]]).flatten()
                     w = torch.as_tensor(sel.wcal[ce[:, 0], ce[:, 1]], device=self.device, dtype=p.dtype)
                     cal = cal + (w * F.binary_cross_entropy(pp, qq.detach(), reduction='none')).sum()
         return N, cal
@@ -412,22 +481,24 @@ class CountNet(nn.Module):
             with torch.no_grad():
                 lp = self.log_probs(self.severity(Ns))
                 return lp.float(), -lp[torch.arange(len(imgs), device=lp.device), labels.to(lp.device)].mean()
+        if self.head_fit:
+            self._fit += [(n, int(y)) for n, y in zip(Ns.cpu().numpy(), labels)]
         Nl = Ns.clone().requires_grad_(True)
         lp = self.log_probs(self.severity(Nl))
         B = len(imgs)
         nll = -lp[torch.arange(B, device=lp.device), labels.to(lp.device)].mean()
         nll.backward()                                  # head parameters and dL/dN
-        gN = Nl.grad.detach()                           # (B, T)
+        gN = Nl.grad.detach()                           # (B, K)
         cal_tot = 0.0
         for x, s, g in zip(imgs, sels, gN):
-            g = g.to(x.dtype)
+            g = torch.as_tensor(self.cell_values(g.cpu().numpy()), device=self.device, dtype=x.dtype)  # (T, G, G)
             rd = torch.as_tensor(s.read, device=self.device)
             wc = torch.as_tensor(s.wcal, device=self.device, dtype=x.dtype)
             qd = torch.as_tensor(s.q, device=self.device, dtype=x.dtype)
             for r0, r1, c0, c1 in self.tiles():
                 pt = self.prior_tile(x, r0, r1, c0, c1)
                 rt = rd[r0:r1, c0:c1].unsqueeze(0)
-                sur = (g.view(-1, 1, 1) * torch.where(rt, torch.zeros_like(pt), pt)).sum()
+                sur = (g[:, r0:r1, c0:c1] * torch.where(rt, torch.zeros_like(pt), pt)).sum()
                 if bool(rt.any()):
                     bce = F.binary_cross_entropy(pt, qd[:, r0:r1, c0:c1], reduction='none')
                     calt = (wc[r0:r1, c0:c1].unsqueeze(0) * torch.where(rt, bce, torch.zeros_like(bce))).sum()
@@ -441,7 +512,7 @@ class CountNet(nn.Module):
                 for m, (r, c) in enumerate(rc):
                     ce = s.cells[st + m]
                     if len(ce):
-                        sur = sur + (g.view(-1, 1) * qc[m][:, ce[:, 0] - r, ce[:, 1] - c]).sum()
+                        sur = sur + (g[:, ce[:, 0], ce[:, 1]] * qc[m][:, ce[:, 0] - r, ce[:, 1] - c]).sum()
                 if torch.is_tensor(sur):
                     sur.backward()
         loss = float(nll) + cal_tot / B

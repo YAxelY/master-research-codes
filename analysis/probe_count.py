@@ -38,6 +38,11 @@ VARIANTS = {
     'v1': dict(),
     'm100_sum': dict(logit_mult=100.0, cal_norm='sum'),
     'm300_sum': dict(logit_mult=300.0, cal_norm='sum'),
+    # version 3 (after v2: grades off by one, the head barely moved from its
+    # start): thresholds fitted after each epoch, or the head's own learning
+    # rate (x100, no weight decay)
+    'fit': dict(logit_mult=100.0, cal_norm='sum', head_fit=True),
+    'hlr': dict(logit_mult=100.0, cal_norm='sum', head_lr_mult=100.0),
 }
 
 
@@ -53,9 +58,15 @@ def count_conf(S, **kw):
 
 def train_count(tr, te, epochs, seed=0, **kw):
     set_seed(seed)
+    kw = dict(kw)
+    hm = float(kw.pop('head_lr_mult', 1.0))
     conf = count_conf(512, n_epoch=epochs, seed=seed, **kw)
     net = CountNet(conf, device)
-    opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.1)
+    head = set(map(id, net.head_parameters()))
+    groups = [{'params': [p for p in net.parameters() if id(p) not in head], 'lr_mult': 1.0},
+              {'params': net.head_parameters(), 'lr_mult': hm,
+               'weight_decay': 0.0 if hm != 1.0 else 0.1}]
+    opt = torch.optim.AdamW(groups, lr=1e-4, weight_decay=0.1)
     B, hist = 16, []
     n_step_epoch, it = -(-len(tr) // B), 0
     for ep in range(epochs):
@@ -70,14 +81,18 @@ def train_count(tr, te, epochs, seed=0, **kw):
             opt.zero_grad()
             it += 1
             adjust_learning_rate(0.2 * epochs, epochs, 1e-4, opt, n_step_epoch, it)
+            for gp in opt.param_groups:             # the schedule sets group 0 (multiplier 1)
+                gp['lr'] = opt.param_groups[0]['lr'] * gp['lr_mult']
             _, loss = net.step(imgs, lab, train=True)
             opt.step()
             tot += float(loss) * len(idx)
         lg = net.pop_log()
+        if net.head_fit:
+            lg['head_fit_nll'] = net.fit_head()
         ev = eval_count(net, te[:200], full=False)
         hist.append({'epoch': ep + 1, 'loss': tot / len(perm), 's': time.perf_counter() - t0,
                      **{f'train_{k}': v for k, v in lg.items()},
-                     **{f'val_{k}': v for k, v in ev.items() if not isinstance(v, dict)}})
+                     **{f'val_{k}': v for k, v in ev.items() if not isinstance(v, (dict, list))}})
         print(f"  count {kw} ep {ep + 1}: {hist[-1]}", flush=True)
     return net, hist
 
@@ -121,7 +136,10 @@ def eval_count(net, data, full=True):
     y, g = np.array(y), np.array(g)
     allN = np.concatenate([v for v in Ns.values()])
     allY = np.concatenate([[k] * len(v) for k, v in Ns.items()])
-    out = {'accuracy': float((y == g).mean()), 'kappa': qwk(y, g),
+    cm = np.zeros((net.n_class, net.n_class), int)
+    for a_, b_ in zip(y, g):
+        cm[a_, b_] += 1
+    out = {'accuracy': float((y == g).mean()), 'kappa': qwk(y, g), 'confusion': cm.tolist(),
            'windows_by_class': {int(k): float(np.mean(v)) for k, v in sorted(wins.items())},
            'N_by_class': {int(k): float(np.mean(v)) for k, v in sorted(Ns.items())},
            'N_spots_corr': float(np.corrcoef(allN, allY)[0, 1]) if len(set(allY)) > 1 else float('nan'),
@@ -191,7 +209,8 @@ def main():
             e = eval_count(net, te, full=False)
             R['alpha'][str(al)] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
         net.alpha = 0.01
-        R['select_by_size'] = time_plan(net, (512, 1024) if a.smoke else (512, 2048, 3584), **kw)
+        R['select_by_size'] = time_plan(net, (512, 1024) if a.smoke else (512, 2048, 3584),
+                                        **{k: v for k, v in kw.items() if k != 'head_lr_mult'})
         res.setdefault('count', {})[vname] = R
         print('count', vname, ev, flush=True)
         (out / 'summary.json').write_text(json.dumps(res, indent=1))
