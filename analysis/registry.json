@@ -302,5 +302,21 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-count-v6": {
+    "description": "design v4 probe 1, version 6: fast head (head lr x100, as hlr in version 3) with the whole-number stop (\u00a78b), without (hlr_int) and with (hlr_int_gate) the emptiness gate (\u00a78c)",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_count.py",
+      "--variants",
+      "hlr_int,hlr_int_gate",
+      "--no-floor",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

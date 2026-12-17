@@ -49,6 +49,9 @@ VARIANTS = {
     # version 5: background started low, or the emptiness gate (design v4 §8c)
     'int_mass': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer', prior_mass=0.01),
     'int_gate': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer', gate=True),
+    # version 6: the fast head (hlr) with the whole-number stop, with and without the gate
+    'hlr_int': dict(logit_mult=100.0, cal_norm='sum', head_lr_mult=100.0, stop_rule='integer'),
+    'hlr_int_gate': dict(logit_mult=100.0, cal_norm='sum', head_lr_mult=100.0, stop_rule='integer', gate=True),
 }
 
 
