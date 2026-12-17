@@ -318,5 +318,22 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-refute-faint": {
+    "description": "falsification probe, version 4: CountNet with the fast head (count_hlr, head lr x100) on the faint task (8 l faint spots), same images as versions 1 to 3",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_refute.py",
+      "--tasks",
+      "faint",
+      "--models",
+      "count_hlr",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

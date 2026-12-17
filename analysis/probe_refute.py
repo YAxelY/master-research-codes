@@ -139,7 +139,9 @@ COUNT_VARIANTS = {'count': dict(logit_mult=100.0, cal_norm='sum', head_fit=True)
                   # whole-number stop (design v4 §8b)
                   'count_int': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer'),
                   'count_int_r2': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer',
-                                       regions=2)}
+                                       regions=2),
+                  # fast head: head learning rate x100 (hlr in probe_count, version 3)
+                  'count_hlr': dict(logit_mult=100.0, cal_norm='sum', head_lr_mult=100.0)}
 
 
 def build(kind, n_class, variant='sup'):
@@ -191,7 +193,14 @@ def train_eval(kind, task, tr, te, epochs, seed=0, log=print, variant='sup'):
     conf, net = build(kind, nc, variant)
     if kind in ('sup', 'count'):
         conf.n_epoch = epochs
-    opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.1)
+    hm = float(getattr(conf, 'head_lr_mult', 1.0)) if kind == 'count' else 1.0
+    if hm != 1.0:       # the head in its own group, lr x hm (as train_count in probe_count)
+        head = set(map(id, net.head_parameters()))
+        groups = [{'params': [p for p in net.parameters() if id(p) not in head], 'lr_mult': 1.0},
+                  {'params': net.head_parameters(), 'lr_mult': hm, 'weight_decay': 0.0}]
+    else:
+        groups = [{'params': list(net.parameters()), 'lr_mult': 1.0}]
+    opt = torch.optim.AdamW(groups, lr=1e-4, weight_decay=0.1)
     crit = IPSLoss()
     B, hist = 16, []
     n_step_epoch, it = -(-len(tr) // B), 0
@@ -211,6 +220,8 @@ def train_eval(kind, task, tr, te, epochs, seed=0, log=print, variant='sup'):
             # the suite's schedule (original IPS code): warm-up over 20 % of the
             # epochs (10 of 50 in the suite), then cosine to 0.1 % of the peak
             adjust_learning_rate(0.2 * epochs, epochs, 1e-4, opt, n_step_epoch, it)
+            for gp in opt.param_groups:             # the schedule sets group 0 (multiplier 1)
+                gp['lr'] = opt.param_groups[0]['lr'] * gp['lr_mult']
             if kind == 'count':
                 _, loss = net.step(imgs, lab, train=True)
             elif kind == 'sup':
