@@ -126,6 +126,14 @@ class CountNet(nn.Module):
         self.alpha = float(conf.get('alpha', 0.01))
         self.rho = float(conf.get('rho', 0.05))
         self.max_windows = int(conf.get('max_windows', 64) or 0) or None
+        # logits = logit_mult x the output layers' raw output (as beta in v3):
+        # with Adam each parameter moves by about lr per step, so a logit that
+        # starts at log(1 / G^2) (about -8 at 512 px) needs a multiplier to
+        # reach a spot's value within a probe's 1500 steps (probe-count, 2026-12-16)
+        self.logit_mult = float(conf.get('logit_mult', 1.0))
+        # calibration term: 'sum' over the cells (a log-likelihood, design §4)
+        # or 'mean' per cell of the image (first probe)
+        self.cal_norm = str(conf.get('cal_norm', 'mean'))
         self.enc_chunk = int(conf.get('enc_chunk', 16))
         self.tile_cells = int(conf.get('tile_cells', 32))
         pv = conf.get('pad_value', None) or [0.0] * conf.n_chan_in
@@ -134,10 +142,12 @@ class CountNet(nn.Module):
         self.scanner = Scanner(conf.n_chan_in, int(conf.get('scorer_width', 32)),
                                int(conf.get('scorer_depth', 6)), self.cell, self.T)
         with torch.no_grad():                   # prior: one lesion per image on average
-            self.scanner.out.bias.fill_(-math.log(self.G * self.G - 1.0))
+            self.scanner.out.bias.fill_(-math.log(self.G * self.G - 1.0) / self.logit_mult)
+            self.scanner.out.weight.div_(self.logit_mult)   # same function at start for any multiplier
         self.verifier = Verifier(conf.n_chan_in, bool(conf.get('pretrained', True)), self.T)
         with torch.no_grad():
-            self.verifier.out.bias.fill_(-math.log(self.G * self.G - 1.0))
+            self.verifier.out.bias.fill_(-math.log(self.G * self.G - 1.0) / self.logit_mult)
+            self.verifier.out.weight.div_(self.logit_mult)
         # severity phi_t(N) = u N + v log(1 + N) + r (1 - exp(-N)), via softplus
         self.phi_raw = nn.Parameter(torch.zeros(self.T, 3))
         # thresholds theta_0 < theta_1 < ...: theta_0 + cumulative softplus
@@ -174,7 +184,7 @@ class CountNet(nn.Module):
         """(T, r1 - r0, c1 - c0) prior probabilities of the cells of a tile."""
         cs, h = self.cell, self.scanner.halo_px
         x = self.crop(img, r0 * cs - h, c0 * cs - h, (r1 - r0) * cs + 2 * h, (c1 - c0) * cs + 2 * h)
-        return torch.sigmoid(self.scanner(x.unsqueeze(0))[0])
+        return torch.sigmoid(self.logit_mult * self.scanner(x.unsqueeze(0))[0])
 
     def tiles(self):
         t, G = self.tile_cells, self.G
@@ -197,7 +207,7 @@ class CountNet(nn.Module):
         # centred on the cell (test Q9)
         o = cs // 2
         x = torch.stack([self.crop(img, (r - hc) * cs + o, (c - hc) * cs + o, side, side) for r, c in win_rc])
-        q = torch.sigmoid(self.verifier(x))
+        q = torch.sigmoid(self.logit_mult * self.verifier(x))
         return q[:, :, hc:hc + k, hc:hc + k]
 
     # ---------------------------------------------------------------- head
@@ -356,7 +366,7 @@ class CountNet(nn.Module):
             wcal[ce[:, 0], ce[:, 1]] = 1.0 / self.rho
         Nfin = np.where(read[None], q, p).reshape(T, -1).sum(1)
         sel = SimpleNamespace(p=p, q=q, read=read, win_rc=all_rc, cells=all_cells,
-                              n_order=len(win_rc), n_cal=len(cal_rc), N=Nfin, wcal=wcal / (G * G),
+                              n_order=len(win_rc), n_cal=len(cal_rc), N=Nfin, wcal=wcal / (G * G if self.cal_norm == 'mean' else 1.0),
                               capped=capped)
         if self.training:
             self._log.append({'windows': len(win_rc), 'cal': len(cal_rc), 'capped': float(capped),

@@ -31,6 +31,15 @@ from ips_suite.training.schedule import adjust_learning_rate                 # n
 
 CUDA = torch.cuda.is_available()
 
+# settings of CountNet compared in one run (version 2 of the probe, after the
+# first run did not converge: logits from log(1/G^2) need a multiplier under
+# Adam, and the calibration term as a sum of log-likelihoods, design v4 §4)
+VARIANTS = {
+    'v1': dict(),
+    'm100_sum': dict(logit_mult=100.0, cal_norm='sum'),
+    'm300_sum': dict(logit_mult=300.0, cal_norm='sum'),
+}
+
 
 def count_conf(S, **kw):
     c = copy.deepcopy(make_conf('ddr_sup64', 42))
@@ -107,7 +116,8 @@ def eval_count(net, data, full=True):
             spot = np.zeros((net.G, net.G), bool)
             for cy, cx, r in d[2]:
                 spot[min(cy // cs, net.G - 1), min(cx // cs, net.G - 1)] = True
-            cellspot.append((sa.q[0][spot].tolist(), sa.q[0][~spot].mean()))
+            cellspot.append((sa.q[0][spot].tolist(), sa.q[0][~spot].mean(), sa.p[0][spot].tolist(),
+                             sa.p[0][~spot].mean()))
     y, g = np.array(y), np.array(g)
     allN = np.concatenate([v for v in Ns.values()])
     allY = np.concatenate([[k] * len(v) for k, v in Ns.items()])
@@ -119,18 +129,21 @@ def eval_count(net, data, full=True):
     if full:
         out['stop_changed_share'] = float(np.mean(changed))
         out['ece_prior_vs_posterior'] = ece(np.concatenate(pp), np.concatenate(qq))
-        sq = [v for a, _ in cellspot for v in a]
+        sq = [v for c in cellspot for v in c[0]]
+        sp = [v for c in cellspot for v in c[2]]
         out['q_spot_cell_mean'] = float(np.mean(sq)) if sq else float('nan')
-        out['q_other_cell_mean'] = float(np.mean([b for _, b in cellspot]))
+        out['q_other_cell_mean'] = float(np.mean([c[1] for c in cellspot]))
+        out['p_spot_cell_mean'] = float(np.mean(sp)) if sp else float('nan')
+        out['p_other_cell_mean'] = float(np.mean([c[3] for c in cellspot]))
     return out
 
 
 @torch.no_grad()
-def time_plan(net, sizes, n_img=8):
+def time_plan(net, sizes, n_img=8, **kw):
     """Time (ms, median) of prior + read order + reads with the stop, and windows."""
     out = {}
     for S2 in sizes:
-        c = count_conf(S2, seed=0)
+        c = count_conf(S2, seed=0, **kw)
         n2 = CountNet(c, device)
         n2.load_state_dict(net.state_dict())
         n2.eval()
@@ -151,6 +164,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--smoke', action='store_true')
     ap.add_argument('--no-floor', action='store_true', help="skip the v3 floor reference")
+    ap.add_argument('--variants', default='v1', help="comma-separated keys of VARIANTS")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -163,22 +177,25 @@ def main():
     data = [synth_image(rng) for _ in range(n_tr + n_te)]
     tr, te = data[:n_tr], data[n_tr:]
 
-    net, hist = train_count(tr, te, epochs)
-    ev = eval_count(net, te)
-    R = {'test': ev, 'history': hist, 'shift': {}, 'alpha': {}}
-    for sname, sa, sb in SHIFTS:
-        te_s = [(sa * d[0] + sb,) + tuple(d[1:]) for d in te]
-        e = eval_count(net, te_s, full=False)
-        R['shift'][sname] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
-    for al in (0.1, 0.01, 0.001):
-        net.alpha = al
-        e = eval_count(net, te, full=False)
-        R['alpha'][str(al)] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
-    net.alpha = 0.01
-    R['select_by_size'] = time_plan(net, (512, 1024) if a.smoke else (512, 2048, 3584))
-    res['count'] = R
-    print('count', ev, flush=True)
-    (out / 'summary.json').write_text(json.dumps(res, indent=1))
+    for vname in a.variants.split(','):
+        kw = VARIANTS[vname]
+        net, hist = train_count(tr, te, epochs, **kw)
+        ev = eval_count(net, te)
+        R = {'settings': kw, 'test': ev, 'history': hist, 'shift': {}, 'alpha': {}}
+        for sname, sa, sb in SHIFTS:
+            te_s = [(sa * d[0] + sb,) + tuple(d[1:]) for d in te]
+            e = eval_count(net, te_s, full=False)
+            R['shift'][sname] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
+        for al in (0.1, 0.01, 0.001):
+            net.alpha = al
+            e = eval_count(net, te, full=False)
+            R['alpha'][str(al)] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
+        net.alpha = 0.01
+        R['select_by_size'] = time_plan(net, (512, 1024) if a.smoke else (512, 2048, 3584), **kw)
+        res.setdefault('count', {})[vname] = R
+        print('count', vname, ev, flush=True)
+        (out / 'summary.json').write_text(json.dumps(res, indent=1))
+        del net
 
     if not a.no_floor:
         fnet, fh = train_synth(False, tr, te, epochs, floor=True)

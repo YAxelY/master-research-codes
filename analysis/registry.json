@@ -237,5 +237,21 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-count-v2": {
+    "description": "design v4 probe 1, version 2: CountNet with logit multiplier 100 and 300 and the calibration term as a sum (first run did not converge); no floor reference (floor 0.882 in the first run); shifts, alpha curve, selection time",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_count.py",
+      "--variants",
+      "m100_sum,m300_sum",
+      "--no-floor",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

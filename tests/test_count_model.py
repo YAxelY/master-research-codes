@@ -320,3 +320,32 @@ def test_Q12_head_accepts_inputs_on_another_device_and_dtype():
     assert torch.allclose(h, net.severity(N), atol=1e-6)
     assert net32.log_probs(h).dtype == torch.float64
     assert net32.grade_of(float(h)) == net.grade_of(float(h))
+
+
+@pytest.mark.parametrize('mult,norm', [(10.0, 'sum'), (30.0, 'mean')])
+def test_Q13_options_keep_the_two_pass_gradient_exact_and_the_prior(mult, norm):
+    """logit_mult and cal_norm: the untrained prior is still 1 / (G^2 - 1)
+    odds per cell, and the two-pass gradient equals the whole graph."""
+    conf, net = small(rho=0.4, enc_chunk=2, max_windows=5, logit_mult=mult, cal_norm=norm)
+    net.eval()
+    _, ref1 = small(rho=0.4, enc_chunk=2, max_windows=5)          # multiplier 1, same seed
+    ref1.eval()
+    assert torch.allclose(net.prior(image(0)), ref1.prior(image(0)), rtol=1e-6, atol=1e-12)
+    with torch.no_grad():
+        net.scanner.out.bias.fill_(-1.0 / mult)
+    net.train()
+    imgs = torch.stack([image(i) for i in range(3)])
+    lab = torch.tensor([0, 2, 4])
+    net.reseed(7)
+    sels = [net.select(x) for x in imgs]
+    net.zero_grad(set_to_none=True)
+    net.loss_reference(imgs, lab, sels).backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    net.reseed(7)
+    net.step(imgs, lab, train=True)
+    got = _grads(net)
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    w = sels[0].wcal[sels[0].read]
+    assert (w.min() >= (1.0 if norm == 'sum' else 1.0 / net.G ** 2) - 1e-12)
