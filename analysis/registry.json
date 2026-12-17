@@ -320,7 +320,7 @@
     "outputs": "{out}"
   },
   "probe-refute-faint": {
-    "description": "falsification probe, version 4: CountNet with the fast head (count_hlr, head lr x100) on the faint task (8 l faint spots), same images as versions 1 to 3",
+    "description": "falsification probe, version 4: CountNet with the fast head and the whole-number stop (count_hlr_int, design chosen after probe-count-v6) on the faint task (8 l faint spots), same images as versions 1 to 3",
     "needs": [],
     "gpu": true,
     "datasets": false,
@@ -330,7 +330,7 @@
       "--tasks",
       "faint",
       "--models",
-      "count_hlr",
+      "count_hlr_int",
       "--out",
       "{out}"
     ],

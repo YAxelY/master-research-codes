@@ -141,7 +141,10 @@ COUNT_VARIANTS = {'count': dict(logit_mult=100.0, cal_norm='sum', head_fit=True)
                   'count_int_r2': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer',
                                        regions=2),
                   # fast head: head learning rate x100 (hlr in probe_count, version 3)
-                  'count_hlr': dict(logit_mult=100.0, cal_norm='sum', head_lr_mult=100.0)}
+                  'count_hlr': dict(logit_mult=100.0, cal_norm='sum', head_lr_mult=100.0),
+                  # fast head + whole-number stop (hlr_int in probe_count, version 6)
+                  'count_hlr_int': dict(logit_mult=100.0, cal_norm='sum', head_lr_mult=100.0,
+                                        stop_rule='integer')}
 
 
 def build(kind, n_class, variant='sup'):
