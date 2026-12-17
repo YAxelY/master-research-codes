@@ -25,7 +25,11 @@ if it could change the grade (P3).
    with probability 1 - alpha / (2K) per tail (K = T x regions counts);
    since h is increasing in every count, the grade is fixed when it is the same at both ends of the h range.
    Reading stops at the first window after which this holds (or at the time
-   guard max_windows, logged).
+   guard max_windows, logged). Option stop_rule = 'integer': the unread part
+   X_k of each count is a whole number >= 0 under the same model, so the grade
+   is fixed when it is the same from X = 0 to a cap c_k with P(X_k >= c_k + 1)
+   <= alpha / K (Markov and Chernoff bounds); an image whose unread prior mass
+   is below alpha / K needs no read at all.
 
 Training: loss = ordinal NLL of the grade given N (mean over the batch)
 + calibration (binary cross-entropy of p against the verifier's q, held
@@ -108,6 +112,28 @@ def bennett_dev(V, delta):
     return hi
 
 
+def integer_tail(mu, m):
+    """Upper bound on P(X >= m) for X a sum of independent Bernoulli terms
+    with mean mu, m an integer: min of Markov (mu / m) and the Chernoff bound
+    exp(-mu) (e mu / m)^m (valid for m > mu)."""
+    if m <= 0:
+        return 1.0
+    if mu <= 0.0:
+        return 0.0
+    b = mu / m
+    if m > mu:
+        b = min(b, math.exp(-mu + m * (1.0 + math.log(mu / m))))
+    return min(1.0, b)
+
+
+def integer_cap(mu, delta):
+    """Smallest integer c >= 0 with P(X >= c + 1) <= delta (integer_tail)."""
+    c = 0
+    while integer_tail(mu, c + 1) > delta:
+        c += 1
+    return c
+
+
 class CountNet(nn.Module):
 
     is_mil = False
@@ -142,6 +168,13 @@ class CountNet(nn.Module):
         # too slowly to follow the counts (probe-count-v2, 2026-12-17)
         self.head_fit = bool(conf.get('head_fit', False))
         self.alpha = float(conf.get('alpha', 0.01))
+        # 'bennett' (continuous deviation of the unread count, both tails) or
+        # 'integer': the unread count X is a whole number >= 0, so the grade
+        # is fixed if it is the same from X = 0 up to a cap c with
+        # P(X >= c + 1) <= alpha / K (design v4 §8b)
+        self.stop_rule = str(conf.get('stop_rule', 'bennett'))
+        if self.stop_rule not in ('bennett', 'integer'):
+            raise ValueError("stop_rule must be 'bennett' or 'integer'")
         self.rho = float(conf.get('rho', 0.05))
         self.max_windows = int(conf.get('max_windows', 64) or 0) or None
         # logits = logit_mult x the output layers' raw output (as beta in v3):
@@ -157,14 +190,30 @@ class CountNet(nn.Module):
         pv = conf.get('pad_value', None) or [0.0] * conf.n_chan_in
         self.register_buffer('pad_val', torch.tensor(pv, dtype=torch.float32), persistent=False)
 
+        # expected number of lesions per image at the start (scanner and
+        # verifier): 1 by default; lower values start the background lower, so
+        # that empty images can stop early (design v4 §8c)
+        self.prior_mass = float(conf.get('prior_mass', 1.0))
+        if not 0.0 < self.prior_mass < self.G * self.G:
+            raise ValueError("prior_mass must be in (0, cells)")
+        b0 = -math.log(self.G * self.G / self.prior_mass - 1.0) / self.logit_mult
+        # emptiness gate (design v4 §8c): one more scanner channel z, pooled
+        # over the image by log-sum-exp; P(image holds a lesion) =
+        # sigmoid(LSE(z) + gate_b); at inference an image with P <= alpha is
+        # graded lowest without reading
+        self.gate = bool(conf.get('gate', False))
         self.scanner = Scanner(conf.n_chan_in, int(conf.get('scorer_width', 32)),
-                               int(conf.get('scorer_depth', 6)), self.cell, self.T)
-        with torch.no_grad():                   # prior: one lesion per image on average
-            self.scanner.out.bias.fill_(-math.log(self.G * self.G - 1.0) / self.logit_mult)
+                               int(conf.get('scorer_depth', 6)), self.cell, self.T + int(self.gate))
+        with torch.no_grad():
+            self.scanner.out.bias[:self.T].fill_(b0)
+            if self.gate:
+                self.scanner.out.bias[self.T:].fill_(0.0)
             self.scanner.out.weight.div_(self.logit_mult)   # same function at start for any multiplier
+        if self.gate:
+            self.gate_b = nn.Parameter(torch.tensor(-math.log(self.G * self.G)))
         self.verifier = Verifier(conf.n_chan_in, bool(conf.get('pretrained', True)), self.T)
         with torch.no_grad():
-            self.verifier.out.bias.fill_(-math.log(self.G * self.G - 1.0) / self.logit_mult)
+            self.verifier.out.bias.fill_(b0)
             self.verifier.out.weight.div_(self.logit_mult)
         # severity phi_t(N) = u N + v log(1 + N) + r (1 - exp(-N)), via softplus
         self.phi_raw = nn.Parameter(torch.zeros(self.T, 3))
@@ -204,11 +253,28 @@ class CountNet(nn.Module):
         return out
 
     # ------------------------------------------------------------- scanner
-    def prior_tile(self, img, r0, r1, c0, c1):
-        """(T, r1 - r0, c1 - c0) prior probabilities of the cells of a tile."""
+    def scan_tile(self, img, r0, r1, c0, c1):
+        """(T [+ 1], r1 - r0, c1 - c0) scanner logits of the cells of a tile
+        (the last channel is the gate's z if the gate is on)."""
         cs, h = self.cell, self.scanner.halo_px
         x = self.crop(img, r0 * cs - h, c0 * cs - h, (r1 - r0) * cs + 2 * h, (c1 - c0) * cs + 2 * h)
-        return torch.sigmoid(self.logit_mult * self.scanner(x.unsqueeze(0))[0])
+        return self.logit_mult * self.scanner(x.unsqueeze(0))[0]
+
+    def prior_tile(self, img, r0, r1, c0, c1):
+        """(T, r1 - r0, c1 - c0) prior probabilities of the cells of a tile."""
+        return torch.sigmoid(self.scan_tile(img, r0, r1, c0, c1)[:self.T])
+
+    def scan(self, img):
+        """Prior (T, G, G) and, with the gate, the log-sum-exp of z over the image."""
+        out = torch.empty(self.T, self.G, self.G, device=self.device, dtype=img.dtype)
+        lses = []
+        for r0, r1, c0, c1 in self.tiles():
+            z = self.scan_tile(img, r0, r1, c0, c1)
+            out[:, r0:r1, c0:c1] = torch.sigmoid(z[:self.T])
+            if self.gate:
+                lses.append(torch.logsumexp(z[self.T].flatten(), 0))
+        lse = torch.logsumexp(torch.stack(lses), 0) if self.gate else None
+        return out, lse
 
     def tiles(self):
         t, G = self.tile_cells, self.G
@@ -337,6 +403,17 @@ class CountNet(nn.Module):
         unread cells cannot change the grade. N (K,) current counts, Vt (K,)
         variance of the unread cells, mu_un (K,) their prior mass."""
         K = len(N)
+        if self.stop_rule == 'integer':
+            # read part N - mu_un is known; the unread part X_k is a whole
+            # number in [0, c_k] with probability >= 1 - alpha / K each
+            known = np.asarray(N, float) - np.asarray(mu_un, float)
+            cap = np.array([integer_cap(float(m), self.alpha / K) for m in mu_un], float)
+            lo = known
+            hi = np.maximum(known + cap, np.asarray(N, float))      # the reported grade uses N
+            with torch.no_grad():
+                gl = self.grade_of(float(self.severity(torch.as_tensor(lo, dtype=torch.float64))))
+                gh = self.grade_of(float(self.severity(torch.as_tensor(hi, dtype=torch.float64))))
+            return gl == gh
         d = self.alpha / (2 * K)
         lo, hi = np.empty(K), np.empty(K)
         for t in range(K):
@@ -353,7 +430,11 @@ class CountNet(nn.Module):
         """Pass 1: prior, read order, reads (verifier) until the stop, extra
         random reads in training. Returns a record with numpy arrays."""
         T, G, k = self.T, self.G, self.k
-        p = self.prior(img).double().cpu().numpy()                    # (T, G, G)
+        pt, lse = self.scan(img)
+        p = pt.double().cpu().numpy()                                 # (T, G, G)
+        lse = float(lse) if lse is not None else None
+        e = 1.0 / (1.0 + math.exp(-(lse + float(self.gate_b)))) if self.gate else None
+        gated = (self.gate and not self.training and not read_all and e <= self.alpha)
         if read_all:
             win_rc = np.array([(r, c) for r in range(0, G, k) for c in range(0, G, k)], np.int64)
             win_rc = np.minimum(win_rc, G - k)
@@ -374,7 +455,7 @@ class CountNet(nn.Module):
         mu = N.copy()
         R = self.R
         n_read, stopped = len(win_rc), read_all
-        if not read_all and self.stop_ok(N, Vt, mu):
+        if gated or (not read_all and self.stop_ok(N, Vt, mu)):
             n_read, stopped = 0, True
         j = 0
         while j < n_read:
@@ -435,7 +516,7 @@ class CountNet(nn.Module):
         Nfin = self.region_sum(np.where(read[None], q, p))
         sel = SimpleNamespace(p=p, q=q, read=read, win_rc=all_rc, cells=all_cells,
                               n_order=len(win_rc), n_cal=len(cal_rc), N=Nfin, wcal=wcal / (G * G if self.cal_norm == 'mean' else 1.0),
-                              capped=capped)
+                              capped=capped, gate_lse=lse, gate_e=e, gated=gated)
         if self.training:
             self._log.append({'windows': len(win_rc), 'cal': len(cal_rc), 'capped': float(capped),
                               'N': float(Nfin.sum())})
@@ -468,6 +549,10 @@ class CountNet(nn.Module):
         for x, y, s in zip(imgs, labels, sels):
             N, cal = self.counts_graph(x, s)
             tot = tot + (-self.log_probs(self.severity(N))[int(y)] + cal)
+            if self.gate:
+                z = self.scan_tile(x, 0, self.G, 0, self.G)[self.T]
+                lg = torch.logsumexp(z.flatten(), 0) + self.gate_b
+                tot = tot + F.binary_cross_entropy_with_logits(lg, torch.tensor(float(int(y) > 0), dtype=lg.dtype))
         return tot / len(imgs)
 
     def step(self, imgs, labels, criterion=None, train=True):
@@ -480,6 +565,10 @@ class CountNet(nn.Module):
         if not train:
             with torch.no_grad():
                 lp = self.log_probs(self.severity(Ns))
+                for i, s in enumerate(sels):
+                    if s.gated:                         # gated as empty: the lowest grade
+                        lp[i] = -1e9
+                        lp[i, 0] = 0.0
                 return lp.float(), -lp[torch.arange(len(imgs), device=lp.device), labels.to(lp.device)].mean()
         if self.head_fit:
             self._fit += [(n, int(y)) for n, y in zip(Ns.cpu().numpy(), labels)]
@@ -487,18 +576,32 @@ class CountNet(nn.Module):
         lp = self.log_probs(self.severity(Nl))
         B = len(imgs)
         nll = -lp[torch.arange(B, device=lp.device), labels.to(lp.device)].mean()
-        nll.backward()                                  # head parameters and dL/dN
+        gate_loss = 0.0
+        if self.gate:                                   # the gate's LSE as a leaf, as N
+            Ll = torch.tensor([s.gate_lse for s in sels], device=self.device, dtype=torch.float64,
+                              requires_grad=True)
+            tgt = (labels.to(self.device) > 0).double()
+            gate_loss = F.binary_cross_entropy_with_logits(Ll + self.gate_b.double(), tgt)
+            (nll + gate_loss).backward()
+            gL = Ll.grad.detach()
+        else:
+            nll.backward()                              # head parameters and dL/dN
         gN = Nl.grad.detach()                           # (B, K)
         cal_tot = 0.0
-        for x, s, g in zip(imgs, sels, gN):
+        for i, (x, s, g) in enumerate(zip(imgs, sels, gN)):
             g = torch.as_tensor(self.cell_values(g.cpu().numpy()), device=self.device, dtype=x.dtype)  # (T, G, G)
             rd = torch.as_tensor(s.read, device=self.device)
             wc = torch.as_tensor(s.wcal, device=self.device, dtype=x.dtype)
             qd = torch.as_tensor(s.q, device=self.device, dtype=x.dtype)
             for r0, r1, c0, c1 in self.tiles():
-                pt = self.prior_tile(x, r0, r1, c0, c1)
+                zt = self.scan_tile(x, r0, r1, c0, c1)
+                pt = torch.sigmoid(zt[:self.T])
                 rt = rd[r0:r1, c0:c1].unsqueeze(0)
                 sur = (g[:, r0:r1, c0:c1] * torch.where(rt, torch.zeros_like(pt), pt)).sum()
+                if self.gate:                           # d LSE / d z = softmax of z over the image
+                    zg = zt[self.T]
+                    w = torch.exp(zg.detach() - s.gate_lse)
+                    sur = sur + float(gL[i]) * (w * zg).sum()
                 if bool(rt.any()):
                     bce = F.binary_cross_entropy(pt, qd[:, r0:r1, c0:c1], reduction='none')
                     calt = (wc[r0:r1, c0:c1].unsqueeze(0) * torch.where(rt, bce, torch.zeros_like(bce))).sum()
@@ -515,13 +618,15 @@ class CountNet(nn.Module):
                         sur = sur + (g[:, ce[:, 0], ce[:, 1]] * qc[m][:, ce[:, 0] - r, ce[:, 1] - c]).sum()
                 if torch.is_tensor(sur):
                     sur.backward()
-        loss = float(nll) + cal_tot / B
+        loss = float(nll) + float(gate_loss) + cal_tot / B
         return lp.detach().float(), torch.tensor(loss, dtype=torch.float64)
 
     @torch.no_grad()
     def predict(self, img, read_all=False):
         """(grade, record) of one image with the stop (or reading everything)."""
         s = self.select(img, read_all=read_all)
+        if s.gated:
+            return 0, s
         h = float(self.severity(torch.as_tensor(s.N, dtype=torch.float64)))
         return self.grade_of(h), s
 

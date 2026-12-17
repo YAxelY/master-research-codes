@@ -135,7 +135,11 @@ SUP_VARIANTS = {'sup': dict(null_cell=True),            # null entry (§3a, §3d
 # design v4 (CountNet): settings of probe-count-v2 with the head fitted after
 # each epoch; one count per image or one per quadrant (regions = 2)
 COUNT_VARIANTS = {'count': dict(logit_mult=100.0, cal_norm='sum', head_fit=True),
-                  'count_r2': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, regions=2)}
+                  'count_r2': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, regions=2),
+                  # whole-number stop (design v4 §8b)
+                  'count_int': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer'),
+                  'count_int_r2': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer',
+                                       regions=2)}
 
 
 def build(kind, n_class, variant='sup'):

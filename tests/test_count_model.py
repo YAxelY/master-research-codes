@@ -14,7 +14,7 @@ os.environ.setdefault('IPS_WORK', str(Path(os.environ.get('TMPDIR', '/tmp')) / '
 sys.path.insert(0, str(REPO / 'src'))
 
 from ips_suite.config.experiments import make_conf                  # noqa: E402
-from ips_suite.models.count import CountNet, bennett_dev            # noqa: E402
+from ips_suite.models.count import CountNet, bennett_dev, integer_cap, integer_tail   # noqa: E402
 
 
 def small(seed=0, **kw):
@@ -260,6 +260,8 @@ def test_Q10_stop_prefix_and_time_guard():
 
 def _stop_rule(net, N, V, mu):
     """The stop rule written out (specification)."""
+    if net.stop_rule == 'integer':
+        return _stop_rule_int(net, N, mu)
     K = net.K                                        # one count per type and region
     d = net.alpha / (2 * K)
     lo = [max(N[t] - bennett_dev(V[t], d), N[t] - mu[t]) for t in range(K)]
@@ -290,12 +292,13 @@ def _by_region(net, a):
                      for t in range(net.T) for r in range(net.R)])
 
 
+@pytest.mark.parametrize('rule', ['bennett', 'integer'])
 @pytest.mark.parametrize('regions', [1, 2])
 @pytest.mark.parametrize('seed', [0, 1, 2])
-def test_Q11_stop_is_the_first_prefix_where_the_rule_holds(seed, regions):
+def test_Q11_stop_is_the_first_prefix_where_the_rule_holds(seed, regions, rule):
     """Counts recomputed from the record for every prefix of the read order:
     the rule fails before the stop and holds at it."""
-    _, net = small(seed=seed, enc_chunk=2, regions=regions)
+    _, net = small(seed=seed, enc_chunk=2, regions=regions, stop_rule=rule)
     set_prior_bias(net, -3.0)
     net.eval()
     x = image(10 + seed)
@@ -520,3 +523,197 @@ def test_Q14g_a_fast_saturating_head_counts_occupied_regions():
     two = net.severity(torch.tensor([1.8, 1.8, 0.0, 0.0], dtype=torch.float64))
     three = net.severity(torch.tensor([0.6, 0.6, 0.6, 0.0], dtype=torch.float64))
     assert float(three) > float(two) + 0.5 * float(net.phi_params()[0, 2])
+
+
+# ---------------------------------------------------------------- Q16 whole-number stop
+def _exact_tail(p, m):
+    """P(sum of Bernoulli(p) >= m), exact (dynamic programming)."""
+    dist = np.zeros(len(p) + 1)
+    dist[0] = 1.0
+    for pi in p:
+        dist[1:] = dist[1:] * (1 - pi) + dist[:-1] * pi
+        dist[0] *= (1 - pi)
+    return dist[m:].sum()
+
+
+def _stop_rule_int(net, N, mu):
+    """Whole-number stop written out: the grade is the same at the read
+    part alone (X = 0) and at the read part plus the cap c (and at N)."""
+    K = len(N)
+    caps = []
+    for m in mu:
+        c = 0
+        while integer_tail(m, c + 1) > net.alpha / K:
+            c += 1
+        caps.append(c)
+    known = np.asarray(N) - np.asarray(mu)
+    hi = np.maximum(known + np.array(caps), N)
+    g = [net.grade_of(float(net.severity(torch.tensor(v, dtype=torch.float64)))) for v in (known, hi)]
+    return g[0] == g[1]
+
+
+def test_Q16a_integer_tail_bounds_the_exact_tail():
+    rng = np.random.default_rng(4)
+    for _ in range(200):
+        n = int(rng.integers(1, 300))
+        p = rng.uniform(0, 1, n) ** rng.uniform(1, 10)
+        for m in range(0, 6):
+            assert _exact_tail(p, m) <= integer_tail(p.sum(), m) + 1e-12
+    assert integer_tail(0.0, 1) == 0.0 and integer_tail(0.3, 0) == 1.0
+    assert integer_cap(0.002, 0.01) == 0 and integer_cap(0.5, 0.01) >= 2
+
+
+def test_Q16b_integer_stop_errs_less_often_than_alpha():
+    """As Q14c with the whole-number rule, K = 4 counts."""
+    _, net = small(alpha=0.05, regions=2, stop_rule='integer')
+    with torch.no_grad():
+        net.theta0.fill_(1.0)
+        net.dtheta.fill_(0.0)
+    rng = np.random.default_rng(5)
+    worst, n_ok = 0.0, 0
+    for case in range(400):
+        ps = [rng.uniform(0, 1, int(rng.integers(5, 100))) ** rng.uniform(1, 12) for _ in range(4)]
+        known = rng.uniform(0, 2, 4) * (rng.uniform(size=4) < 0.5)
+        mu = np.array([p.sum() for p in ps])
+        N = known + mu
+        V = np.array([(p * (1 - p)).sum() for p in ps])
+        if not net.stop_ok(N, V, mu):
+            continue
+        n_ok += 1
+        g0 = net.grade_of(float(net.severity(torch.as_tensor(N))))
+        X = np.stack([(rng.uniform(size=(4000, len(p))) < p).sum(1) for p in ps], 1) + known
+        lp = net.log_probs(net.severity(torch.as_tensor(X, dtype=torch.float64)))
+        worst = max(worst, float((lp.argmax(-1) != g0).double().mean()))
+    assert n_ok > 30
+    assert worst <= net.alpha + 0.015, worst
+
+
+def test_Q16c_integer_stop_matches_its_specification():
+    _, net = small(n_types=2, alpha=0.03, stop_rule='integer')
+    rng = np.random.default_rng(6)
+    agree = 0
+    for _ in range(300):
+        N = rng.uniform(0, 8, 2)
+        mu = rng.uniform(0, 1, 2) ** 3
+        a, b = net.stop_ok(N, mu, mu), _stop_rule_int(net, N, mu)
+        assert a == b
+        agree += int(a)
+    assert 0 < agree < 300
+
+
+def test_Q16d_small_unread_mass_stops_at_once_with_the_integer_rule_only():
+    """An empty image whose unread prior mass is 0.002 (probe-count-v2) and a
+    0/1 boundary at a count of 0.3: the whole-number rule stops before any
+    read; Bennett's continuous bound cannot (its margin is above 0.3)."""
+    for rule, expect in (('integer', True), ('bennett', False)):
+        _, net = small(stop_rule=rule, alpha=0.01)
+        with torch.no_grad():
+            net.theta0.fill_(float(net.severity(torch.tensor([0.3], dtype=torch.float64))))
+        mu = np.array([0.002])
+        assert net.stop_ok(mu, mu * (1 - 1e-3), mu) == expect, rule
+
+
+def test_Q16e_unknown_stop_rule_is_refused():
+    with pytest.raises(ValueError):
+        small(stop_rule='other')
+
+
+def test_Q16f_integer_stop_checks_the_reported_count():
+    """Cap 0 (unread mass 0.004 < alpha): X = 0 is the bound's whole range,
+    but the reported grade uses N = read part + 0.004. With a grade boundary
+    between the two, the rule must not stop."""
+    _, net = small(stop_rule='integer', alpha=0.01)
+    known = 1.0
+    h = lambda n: float(net.severity(torch.tensor([n], dtype=torch.float64)))      # noqa: E731
+    lo, hi = -20.0, 20.0                    # theta_0 such that the grade changes at count known + 0.002
+    with torch.no_grad():
+        for _ in range(100):
+            mid = 0.5 * (lo + hi)
+            net.theta0.fill_(mid)
+            if net.grade_of(h(known + 0.002)) == 0:
+                hi = mid
+            else:
+                lo = mid
+        net.theta0.fill_(0.5 * (lo + hi))
+    assert net.grade_of(h(known)) != net.grade_of(h(known + 0.004))
+    mu = np.array([0.004])
+    assert integer_cap(0.004, 0.01) == 0
+    assert not net.stop_ok(known + mu, mu, mu)
+    with torch.no_grad():
+        net.theta0.fill_(net.theta0 + 3.0)      # boundary far above: stop
+    assert net.stop_ok(known + mu, mu, mu)
+
+
+# ---------------------------------------------------------------- Q17 start prior, gate
+@pytest.mark.parametrize('mass', [1.0, 0.01])
+def test_Q17a_start_prior_has_the_set_mass(mass):
+    """With zero output weights, every cell's prior (and posterior) is
+    mass / G^2, so the expected count of any image is the set mass."""
+    _, net = small(prior_mass=mass, logit_mult=100.0)
+    with torch.no_grad():
+        net.scanner.out.weight.zero_()
+        net.verifier.out.weight.zero_()
+    x = image(0)
+    # the bias is set in float32 before the test model is made double
+    assert abs(float(net.prior(x).sum()) - mass) < 1e-6 * mass
+    q = net.verify(x, np.array([[0, 0]]))
+    assert np.allclose(q.detach().numpy(), mass / net.G ** 2, rtol=1e-6)
+
+
+@pytest.mark.parametrize('bias', [-4.0, -1.0])
+def test_Q17b_two_pass_gradient_with_the_gate(bias):
+    _, net = small(gate=True, regions=2, rho=0.4, enc_chunk=2, max_windows=5, prior_mass=0.1)
+    set_prior_bias(net, bias)
+    net.train()
+    imgs = torch.stack([image(i) for i in range(3)])
+    lab = torch.tensor([0, 2, 4])
+    net.reseed(7)
+    sels = [net.select(x) for x in imgs]
+    net.zero_grad(set_to_none=True)
+    ref_loss = net.loss_reference(imgs, lab, sels)
+    ref_loss.backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    net.reseed(7)
+    _, loss = net.step(imgs, lab, train=True)
+    got = _grads(net)
+    assert abs(float(loss) - float(ref_loss)) < 1e-9
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+    assert float(ref['gate_b'].abs()) > 0
+    assert float(ref['scanner.out.weight'][net.T:].abs().sum()) > 0     # the gate channel learns
+
+
+def test_Q17c_gate_stops_and_grades_lowest_only_at_inference():
+    _, net = small(gate=True, max_windows=4)
+    set_prior_bias(net, -3.0)
+    x = image(5)
+    with torch.no_grad():                           # a grade boundary near the expected count: the stop alone reads
+        N0 = net.prior(x).flatten(1).sum(1)
+        net.theta0.fill_(float(net.severity(N0 + 0.3)))
+    for gb, expect in ((-60.0, True), (60.0, False)):
+        with torch.no_grad():
+            net.gate_b.fill_(gb)
+        net.eval()
+        g, s = net.predict(x)
+        assert s.gated == expect
+        if expect:
+            assert g == 0 and s.n_order == 0
+            lp, _ = net.step(x.unsqueeze(0), torch.tensor([0]), train=False)
+            assert int(lp[0].argmax()) == 0
+        else:
+            assert s.n_order > 0
+        net.train()                                 # never gated in training
+        assert not net.select(x).gated
+        net.eval()
+        assert not net.select(x, read_all=True).gated
+
+
+def test_Q17d_gate_probability_is_the_lse_of_z():
+    _, net = small(gate=True)
+    net.eval()
+    x = image(6)
+    z = net.scan_tile(x, 0, net.G, 0, net.G)[net.T]
+    s = net.select(x)
+    assert abs(s.gate_lse - float(torch.logsumexp(z.flatten(), 0))) < 1e-9
+    assert abs(s.gate_e - float(torch.sigmoid(torch.logsumexp(z.flatten(), 0) + net.gate_b))) < 1e-9

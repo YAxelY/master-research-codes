@@ -43,6 +43,12 @@ VARIANTS = {
     # rate (x100, no weight decay)
     'fit': dict(logit_mult=100.0, cal_norm='sum', head_fit=True),
     'hlr': dict(logit_mult=100.0, cal_norm='sum', head_lr_mult=100.0),
+    # version 4: the whole-number stop (design v4 §8b)
+    'fit_int': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer'),
+    'fit_int_r2': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer', regions=2),
+    # version 5: background started low, or the emptiness gate (design v4 §8c)
+    'int_mass': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer', prior_mass=0.01),
+    'int_gate': dict(logit_mult=100.0, cal_norm='sum', head_fit=True, stop_rule='integer', gate=True),
 }
 
 
@@ -112,6 +118,7 @@ def ece(p, q, bins=10):
 def eval_count(net, data, full=True):
     net.eval()
     y, g, wins, Ns, nsp, changed, hit, pp, qq, cellspot = [], [], {}, {}, [], [], [], [], [], []
+    mass, gated, gate_e = {}, {}, {}
     cs = net.cell
     for d in data:
         x = rgb(d[0])
@@ -120,6 +127,10 @@ def eval_count(net, data, full=True):
         g.append(gr)
         nsp.append(len(d[2]))
         wins.setdefault(d[1], []).append(s.n_order)
+        mass.setdefault(d[1], []).append(float(s.p.sum()))            # prior mass before any read
+        gated.setdefault(d[1], []).append(float(getattr(s, 'gated', False)))
+        if getattr(s, 'gate_e', None) is not None:
+            gate_e.setdefault(d[1], []).append(s.gate_e)
         Ns.setdefault(d[1], []).append(float(s.N.sum()))
         for cy, cx, r in d[2]:
             hit.append(float(s.read[min(cy // cs, net.G - 1), min(cx // cs, net.G - 1)]))
@@ -142,6 +153,10 @@ def eval_count(net, data, full=True):
     out = {'accuracy': float((y == g).mean()), 'kappa': qwk(y, g), 'confusion': cm.tolist(),
            'windows_by_class': {int(k): float(np.mean(v)) for k, v in sorted(wins.items())},
            'N_by_class': {int(k): float(np.mean(v)) for k, v in sorted(Ns.items())},
+           'prior_mass_by_class': {int(k): float(np.mean(v)) for k, v in sorted(mass.items())},
+           'gated_by_class': {int(k): float(np.mean(v)) for k, v in sorted(gated.items())},
+           'gate_e_quartiles_by_class': {int(k): np.percentile(v, [25, 50, 75]).tolist()
+                                         for k, v in sorted(gate_e.items())},
            'N_spots_corr': float(np.corrcoef(allN, allY)[0, 1]) if len(set(allY)) > 1 else float('nan'),
            'spot_cell_read': float(np.mean(hit)) if hit else float('nan')}
     if full:
@@ -203,11 +218,11 @@ def main():
         for sname, sa, sb in SHIFTS:
             te_s = [(sa * d[0] + sb,) + tuple(d[1:]) for d in te]
             e = eval_count(net, te_s, full=False)
-            R['shift'][sname] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
+            R['shift'][sname] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class', 'gated_by_class')}
         for al in (0.1, 0.01, 0.001):
             net.alpha = al
             e = eval_count(net, te, full=False)
-            R['alpha'][str(al)] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class')}
+            R['alpha'][str(al)] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class', 'gated_by_class')}
         net.alpha = 0.01
         R['select_by_size'] = time_plan(net, (512, 1024) if a.smoke else (512, 2048, 3584),
                                         **{k: v for k, v in kw.items() if k != 'head_lr_mult'})

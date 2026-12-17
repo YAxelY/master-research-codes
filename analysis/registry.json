@@ -286,5 +286,21 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-count-v5": {
+    "description": "design v4 probe 1, version 5: whole-number stop (\u00a78b) with the background started low (int_mass, prior mass 0.01) or the emptiness gate (int_gate) (\u00a78c); thresholds fitted; prior mass, gate probability and gated share by class",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_count.py",
+      "--variants",
+      "int_mass,int_gate",
+      "--no-floor",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }
