@@ -83,6 +83,9 @@ PAIRS = [
     ('ddr_ips66', 'ddr_ips66_orig', "the suite's IPS (projector) against IPS as the original code"),
     ('ddr_ips66_orig', 'ddr_base896', 'IPS as the original code against the full image'),
     ('ddr_idx66', 'ddr_ips66_orig', 'the indexer design against IPS as the original code'),
+    # design v3 (2026-12-16): sparse support with the floor
+    ('ddr_sup64f', 'ddr_ips66_orig', 'sparse support (floor) against IPS as the original code'),
+    ('ddr_sup64f', 'ddr_base896', 'sparse support (floor) against the full image'),
 ]
 
 
