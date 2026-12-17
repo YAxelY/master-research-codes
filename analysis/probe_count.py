@@ -226,6 +226,16 @@ def main():
             net.alpha = al
             e = eval_count(net, te, full=False)
             R['alpha'][str(al)] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class', 'gated_by_class')}
+        # full-read mode (stop target 'complete', inference only): same weights,
+        # stop when no lesion is likely left unread (design v4 §8d)
+        R['complete'] = {}
+        net.stop_target = 'complete'
+        for al in (0.1, 0.01):
+            net.alpha = al
+            e = eval_count(net, te, full=False)
+            R['complete'][str(al)] = {k: e[k] for k in ('accuracy', 'kappa', 'windows_by_class',
+                                                        'spot_cell_read')}
+        net.stop_target = 'grade'
         net.alpha = 0.01
         R['select_by_size'] = time_plan(net, (512, 1024) if a.smoke else (512, 2048, 3584),
                                         **{k: v for k, v in kw.items() if k != 'head_lr_mult'})

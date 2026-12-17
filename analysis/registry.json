@@ -335,5 +335,21 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-count-v7": {
+    "description": "design v4 probe 1, version 7: the chosen design (hlr_int: fast head + whole-number stop) evaluated in grade mode and in full-read mode (stop target 'complete', \u00a78d): windows by class and share of lesion cells read",
+    "needs": [],
+    "gpu": true,
+    "datasets": false,
+    "command": [
+      "{python}",
+      "analysis/probe_count.py",
+      "--variants",
+      "hlr_int",
+      "--no-floor",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }

@@ -175,6 +175,13 @@ class CountNet(nn.Module):
         self.stop_rule = str(conf.get('stop_rule', 'bennett'))
         if self.stop_rule not in ('bennett', 'integer'):
             raise ValueError("stop_rule must be 'bennett' or 'integer'")
+        # what the stop proves, at inference only (training always uses
+        # 'grade'): 'grade', the grade cannot change; 'complete', with
+        # probability >= 1 - alpha no lesion is left in the unread cells
+        # (the unread count X is a whole number: P(X >= 1) <= integer_tail)
+        self.stop_target = str(conf.get('stop_target', 'grade'))
+        if self.stop_target not in ('grade', 'complete'):
+            raise ValueError("stop_target must be 'grade' or 'complete'")
         self.rho = float(conf.get('rho', 0.05))
         self.max_windows = int(conf.get('max_windows', 64) or 0) or None
         # logits = logit_mult x the output layers' raw output (as beta in v3):
@@ -403,6 +410,8 @@ class CountNet(nn.Module):
         unread cells cannot change the grade. N (K,) current counts, Vt (K,)
         variance of the unread cells, mu_un (K,) their prior mass."""
         K = len(N)
+        if self.stop_target == 'complete' and not self.training:
+            return integer_tail(float(np.sum(mu_un)), 1) <= self.alpha
         if self.stop_rule == 'integer':
             # read part N - mu_un is known; the unread part X_k is a whole
             # number in [0, c_k] with probability >= 1 - alpha / K each

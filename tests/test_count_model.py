@@ -717,3 +717,69 @@ def test_Q17d_gate_probability_is_the_lse_of_z():
     s = net.select(x)
     assert abs(s.gate_lse - float(torch.logsumexp(z.flatten(), 0))) < 1e-9
     assert abs(s.gate_e - float(torch.sigmoid(torch.logsumexp(z.flatten(), 0) + net.gate_b))) < 1e-9
+
+
+# ---------------------------------------------------------------- Q18
+# 'complete' stop target (full-read mode): stop only when, with probability
+# >= 1 - alpha, no lesion is left in the unread cells; inference only.
+
+def test_Q18a_complete_target_matches_its_specification():
+    _, net = small(regions=2, stop_rule='integer', stop_target='complete', alpha=0.02)
+    net.eval()
+    rng = np.random.default_rng(8)
+    agree = 0
+    for _ in range(300):
+        mu = rng.uniform(0, 0.02, 4) ** rng.uniform(0.5, 2)
+        N = mu + rng.uniform(0, 5, 4)
+        expect = integer_tail(float(mu.sum()), 1) <= net.alpha
+        assert net.stop_ok(N, mu, mu) == expect
+        agree += int(expect)
+    assert 0 < agree < 300
+
+
+def test_Q18b_complete_target_misses_a_lesion_less_often_than_alpha():
+    """Monte Carlo: when the rule stops, the unread cells hold no lesion with
+    probability >= 1 - alpha."""
+    _, net = small(stop_rule='integer', stop_target='complete', alpha=0.05)
+    net.eval()
+    rng = np.random.default_rng(9)
+    worst, n_ok = 0.0, 0
+    for _ in range(400):
+        p = rng.uniform(0, 1, int(rng.integers(5, 200))) ** rng.uniform(10, 120)
+        mu = np.array([p.sum()])
+        if not net.stop_ok(mu, mu, mu):
+            continue
+        n_ok += 1
+        X = (rng.uniform(size=(4000, len(p))) < p).sum(1)
+        worst = max(worst, float((X >= 1).mean()))
+    assert n_ok > 30
+    assert worst <= net.alpha + 0.01, worst
+
+
+def test_Q18c_complete_target_acts_at_inference_only():
+    """A grade far above the count (theta0 = 50): the grade target stops at
+    once, the complete target keeps reading while the unread mass (0.6) is
+    above alpha. In training the target is ignored: both read the same.
+    (The complete target does not always read more: near a grade boundary
+    the grade target can need more windows.)"""
+    x = image(11)
+    _, g = small(seed=0, stop_rule='integer', alpha=0.05)
+    _, c = small(seed=0, stop_rule='integer', alpha=0.05, stop_target='complete')
+    c.load_state_dict(g.state_dict())
+    for n in (g, c):
+        set_prior_bias(n, -6.0)
+        with torch.no_grad():
+            n.theta0.fill_(50.0)
+    g.eval(), c.eval()
+    sg, sc = g.select(x), c.select(x)
+    assert sg.n_order == 0 and sc.n_order > 0
+    unread = np.where(sc.read[None], 0.0, sc.p).sum()
+    assert integer_tail(float(unread), 1) <= c.alpha
+    g.train(), c.train()
+    g.reseed(0), c.reseed(0)
+    assert g.select(x).n_order == c.select(x).n_order == 0
+
+
+def test_Q18d_unknown_stop_target_is_refused():
+    with pytest.raises(ValueError):
+        small(stop_target='other')
