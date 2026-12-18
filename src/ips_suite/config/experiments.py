@@ -334,3 +334,21 @@ reg('ddr_sup64n', DDR_BASE, 'support', 'support', 'sparse support with a null en
 # replaces the null entry; probe-floor: same accuracy, faint task fixed
 reg('ddr_sup64f', DDR_BASE, 'support', 'support', 'sparse support with the floor',
     floor=True, **SUP)
+
+
+# ------------------------------------------------------------------ count
+# Design v4 of 2026-12-16 (topic: own-work/designs/2026-12-16_lesion-count),
+# variant chosen on 2026-12-17 after probe-count-v6 (§8d): a scanner gives
+# each 8 px cell a prior of holding a lesion; a verifier (ResNet-18 to
+# layer2) reads windows of 8 x 8 cells (64 px, read with a 16 px halo, 96 px)
+# in order of value; the grade is a cumulative-link function of the count
+# N = read part + expected unread part; reading stops when the grade can
+# no longer change at risk alpha (unread count a whole number). The head
+# learns 100 times faster (probe-count-v3). Same data, loss on the grade,
+# B, lr, schedule, epochs as ddr_ips66. max_windows = 64 is a time guard,
+# not a budget (logged when hit).
+COUNT = dict(cell=8, win_cells=8, ver_halo_cells=2, scorer_width=32, scorer_depth=6,
+             tile_cells=32, enc_chunk=16, max_windows=64, n_types=1, regions=1,
+             alpha=0.01, rho=0.05, logit_mult=100.0, cal_norm='sum',
+             head_lr_mult=100.0, stop_rule='integer', scales=[64])
+reg('ddr_count64', DDR_BASE, 'count', 'count', 'CountNet, windows of 64 (96 read)', **COUNT)

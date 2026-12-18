@@ -67,13 +67,17 @@ def post_training(net, conf, criterion, ds_val, ds_test, tag=''):
     jobs = []
     if is_sel and conf.get('selection', 'attention') == 'attention':
         jobs.append(('selection_test', lambda: selection_study(net, ds_test, conf, device, criterion)))
-    if conf.model != 'baseline':          # selectors and MIL (its top-M by attention)
+    if conf.model not in ('baseline', 'count'):   # selectors and MIL (its top-M by attention)
         jobs += [('lesions_test', lambda: lesion_study(net, ds_test, conf, device, split='test', given=g_test)),
                  ('lesions_val', lambda: lesion_study(net, ds_val, conf, device, split='val', given=g_val))]
     if conf.model == 'support':
         from ips_suite.evaluation.localisation import support_study
         jobs += [('support_test', lambda: support_study(net, ds_test, conf, 'test')),
                  ('support_val', lambda: support_study(net, ds_val, conf, 'val'))]
+    if conf.model == 'count':
+        from ips_suite.evaluation.localisation import count_study
+        jobs += [('count_test', lambda: count_study(net, ds_test, conf, 'test')),
+                 ('count_val', lambda: count_study(net, ds_val, conf, 'val'))]
     jobs.append(('gradcam_test', lambda: gradcam_study(net, ds_test, conf, split='test', given=g_test)))
     if jobs:
         for nm, fn in jobs:
@@ -122,7 +126,8 @@ def run(name, seed, n_epoch=None):
     print(f"  parameters         : {cost['params']/1e6:.2f} M"
           + (f" | GFLOPs per image : {cost['gflops_infer']:.2f}" if 'gflops_infer' in cost else ''))
     criterion = IPSLoss(conf.eps)
-    optimizer = torch.optim.AdamW(net.parameters(), lr=0, weight_decay=conf.wd)
+    groups = net.optim_groups(conf) if hasattr(net, 'optim_groups') else net.parameters()
+    optimizer = torch.optim.AdamW(groups, lr=0, weight_decay=conf.wd)
     is_base = conf.model in IMAGE_MODELS
     key = conf.main_metric
 

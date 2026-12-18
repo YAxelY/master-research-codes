@@ -42,7 +42,18 @@ def evaluate_split(net, ds, conf, split, criterion, save=True, tag=''):
     if out['attn'] is not None:
         a = out['attn'][:, :conf.M]
         met['attn_top1_share'] = float(np.mean(a.max(1) / np.maximum(a.sum(1), 1e-12)))
-    if out.get('support'):           # SupportNet: how much it chose to look at
+    if out.get('support') and conf.model == 'count':     # CountNet: reads and counts
+        sp, lab = out['support'], np.asarray(out['y_true'])
+        by = lambda k: {str(int(c)): float(np.mean([d[k] for d, y in zip(sp, lab) if y == c]))
+                        for c in np.unique(lab)}
+        met['count'] = {'windows': float(np.mean([d['windows'] for d in sp])),
+                        'windows_max': int(max(d['windows'] for d in sp)),
+                        'no_window_share': float(np.mean([d['windows'] == 0 for d in sp])),
+                        'capped_share': float(np.mean([d['capped'] for d in sp])),
+                        'gated_share': float(np.mean([d['gated'] for d in sp])),
+                        'windows_by_label': by('windows'), 'N_by_label': by('N'),
+                        'prior_mass_by_label': by('prior_mass')}
+    elif out.get('support'):           # SupportNet: how much it chose to look at
         sp = out['support']
         lab = np.asarray(out['y_true'])
         met['support'] = {k: float(np.mean([d[k] for d in sp]))

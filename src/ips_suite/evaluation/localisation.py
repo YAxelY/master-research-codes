@@ -381,3 +381,53 @@ def support_study(net, ds, conf, split='test', max_images=None):
         pd.DataFrame(rows).to_csv(
             experiments.OUT_EXPE / f"{conf.run_name}_support_{split}.csv", index=False)
     return res
+
+
+@torch.no_grad()
+def count_study(net, ds, conf, split='test', max_images=None):
+    """CountNet against the lesion masks (images that have them): the cells
+    it read (verifier) and the cells it counts as lesion (part of the count
+    >= 0.5, verifier where read, scanner elsewhere). Precision, recall, IoU
+    per lesion type, with chance precision (lesion share of the image)."""
+    les_index = _ddr_lesion_index(conf) if conf.dataset == 'ddr' else {}
+    net.eval()
+    cs, S = net.cell, conf.img_size
+    acc = defaultdict(lambda: defaultdict(float))
+    rows, n_img = [], 0
+    for i in range(len(ds)):
+        masks = _lesion_masks(ds, conf, i, les_index)
+        if not masks:
+            continue
+        g, s = net.predict(ds[i][0].to(device))
+        up = lambda a: np.kron(a, np.ones((cs, cs), bool))[:S, :S]
+        areas = {'read': up(s.read), 'counted': up(net.cell_count_map(s) >= 0.5)}
+        row = {'img': ds.items[i][0].name, 'label': int(ds.items[i][1]), 'grade': int(g),
+               'windows': int(s.n_order), 'N': float(np.sum(s.N))}
+        for t, m in masks.items():
+            a = acc[t]
+            a['n_img'] += 1
+            a['chance_precision'] += float(m.mean())
+            for nm, sup in areas.items():
+                inter, uni = float((sup & m).sum()), float((sup | m).sum())
+                prec = inter / max(float(sup.sum()), 1.0)
+                rec = inter / max(float(m.sum()), 1.0)
+                a[f'{nm}_iou'] += inter / max(uni, 1.0)
+                a[f'{nm}_precision'] += prec
+                a[f'{nm}_recall'] += rec
+                row[f'{t}_{nm}_precision'], row[f'{t}_{nm}_recall'] = prec, rec
+        rows.append(row)
+        n_img += 1
+        if max_images and n_img >= max_images:
+            break
+    res = {}
+    for t, a in acc.items():
+        n = max(a['n_img'], 1)
+        res[t] = {k: (v / n if k != 'n_img' else int(v)) for k, v in a.items()}
+        r = res[t]
+        print(f"  count {split:4s} [{t:7s}] n={r['n_img']:4d}  read: precision {r['read_precision']:.3f} "
+              f"recall {r['read_recall']:.3f} | counted: precision {r['counted_precision']:.3f} "
+              f"recall {r['counted_recall']:.3f} (chance {r['chance_precision']:.3f})")
+    if rows:
+        pd.DataFrame(rows).to_csv(
+            experiments.OUT_EXPE / f"{conf.run_name}_count_{split}.csv", index=False)
+    return res

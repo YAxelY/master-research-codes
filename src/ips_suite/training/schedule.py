@@ -14,5 +14,8 @@ def adjust_learning_rate(n_epoch_warmup, n_epoch, max_lr, optimizer, n_step_epoc
         q = 0.5 * (1 + math.cos(math.pi * s / m))
         end_lr = max_lr * 0.001
         lr = max_lr * q + end_lr * (1 - q)
-    optimizer.param_groups[0]['lr'] = lr
+    # every group follows the schedule, times its own 'lr_mult' (1 if absent:
+    # a single group, as in the original code; CountNet's head has its own)
+    for g in optimizer.param_groups:
+        g['lr'] = lr * g.get('lr_mult', 1.0)
     return lr

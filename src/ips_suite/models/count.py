@@ -614,7 +614,7 @@ class CountNet(nn.Module):
                 if bool(rt.any()):
                     bce = F.binary_cross_entropy(pt, qd[:, r0:r1, c0:c1], reduction='none')
                     calt = (wc[r0:r1, c0:c1].unsqueeze(0) * torch.where(rt, bce, torch.zeros_like(bce))).sum()
-                    cal_tot += float(calt)
+                    cal_tot += float(calt.detach())
                     sur = sur + calt / B
                 sur.backward()
             for st in range(0, len(s.win_rc), self.enc_chunk):
@@ -638,6 +638,67 @@ class CountNet(nn.Module):
             return 0, s
         h = float(self.severity(torch.as_tensor(s.N, dtype=torch.float64)))
         return self.grade_of(h), s
+
+    # ------------------------------------------------- what the suite calls
+    def optim_groups(self, conf):
+        """AdamW parameter groups: the head (phi, thresholds) learns
+        head_lr_mult times faster, without weight decay (probe-count-v3: the
+        thresholds otherwise move too slowly to follow the counts)."""
+        hm = float(conf.get('head_lr_mult', 1.0))
+        head = set(map(id, self.head_parameters()))
+        rest = [p for p in self.parameters() if id(p) not in head]
+        if hm == 1.0:
+            return [{'params': rest + list(self.head_parameters()), 'lr_mult': 1.0}]
+        return [{'params': rest, 'lr_mult': 1.0},
+                {'params': list(self.head_parameters()), 'lr_mult': hm, 'weight_decay': 0.0}]
+
+    @torch.no_grad()
+    def forward(self, imgs):
+        """(B, n_class) log-probabilities with the stop, as in evaluation."""
+        out = []
+        for x in imgs:
+            s = self.select(x)
+            if s.gated:
+                lp = torch.full((self.n_class,), -1e9, dtype=torch.float64)
+                lp[0] = 0.0
+            else:
+                lp = self.log_probs(self.severity(torch.as_tensor(s.N, dtype=torch.float64).unsqueeze(0)))[0].cpu()
+            out.append(lp)
+        return torch.stack(out).float().to(self.device)
+
+    def cell_count_map(self, s):
+        """(G, G) each cell's part of the count: verifier where read, scanner elsewhere."""
+        return np.where(s.read[None], s.q, s.p).sum(0)
+
+    def record_row(self, s):
+        """What the evaluation saves for one image (fixed shapes): windows read
+        (max_windows rows, top-left px, -1 padding), the count confirmed in
+        each, the cell map, and a summary."""
+        M = self.max_windows or (self.G - self.k + 1) ** 2       # windows may overlap
+        coords = -np.ones((M, 3), np.int64)
+        w = s.win_rc[:min(s.n_order, M)]
+        coords[:len(w), 0] = 0
+        coords[:len(w), 1:] = w * self.cell
+        weights = np.zeros(M, np.float32)
+        for j in range(len(w)):
+            ce = s.cells[j]
+            if len(ce):
+                weights[j] = float(s.q[:, ce[:, 0], ce[:, 1]].sum())
+        return {'coords': coords, 'weights': weights,
+                'map': self.cell_count_map(s).astype(np.float32).ravel(),
+                'support': {'windows': int(s.n_order), 'N': float(np.sum(s.N)),
+                            'prior_mass': float(s.p.sum()), 'gated': bool(s.gated),
+                            'capped': bool(s.capped)}}
+
+    @torch.no_grad()
+    def explain(self, img):
+        """(S, S) map in [0, 1] of each cell's part of the count (verifier
+        where read, scanner elsewhere), and the grade explained."""
+        g, s = self.predict(img)
+        m = self.cell_count_map(s).astype(np.float32)
+        canvas = np.kron(m, np.ones((self.cell, self.cell), np.float32))[:self.S, :self.S]
+        top = canvas.max()
+        return (canvas / top if top > 0 else canvas), int(g)
 
     def pop_log(self):
         L, self._log = self._log, []

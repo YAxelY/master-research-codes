@@ -9,7 +9,7 @@ from ips_suite.training.profiler import Profiler
 from ips_suite.training.schedule import adjust_learning_rate
 
 
-IMAGE_MODELS = ('baseline', 'mil', 'support')    # take whole images, one optimiser step per batch
+IMAGE_MODELS = ('baseline', 'mil', 'support', 'count')    # take whole images, one optimiser step per batch
 
 
 def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
@@ -69,7 +69,14 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
                 y_pred += prob.argmax(-1).tolist()
                 y_prob += prob.cpu().numpy().tolist()
                 ids += idx.tolist()
-                if collect and has_step:
+                if collect and has_step and hasattr(net, 'record_row'):     # CountNet
+                    for rec in net.last:
+                        r = net.record_row(rec)
+                        coords_out.append(r['coords'])
+                        attn_out.append(r['weights'])
+                        maps_out.append(r['map'])
+                        support_out.append(r['support'])
+                elif collect and has_step:
                     for rec in net.last:
                         coords_out.append(net.coords_row(rec))
                         attn_out.append(net.weight_row(rec))

@@ -783,3 +783,80 @@ def test_Q18c_complete_target_acts_at_inference_only():
 def test_Q18d_unknown_stop_target_is_refused():
     with pytest.raises(ValueError):
         small(stop_target='other')
+
+
+# ---------------------------------------------------------------- Q19
+# CountNet inside the training suite (ddr_count64): optimiser groups and
+# schedule, one training epoch and one evaluation through run_epoch.
+
+def test_Q19a_schedule_sets_every_group_with_its_multiplier():
+    from ips_suite.training.schedule import adjust_learning_rate
+    _, net = small(head_lr_mult=100.0)
+    conf = make_conf('ddr_count64', 42)
+    opt = torch.optim.AdamW(net.optim_groups(conf), lr=0, weight_decay=0.1)
+    assert len(opt.param_groups) == 2 and opt.param_groups[1]['weight_decay'] == 0.0
+    head = set(map(id, net.head_parameters()))
+    assert {id(p) for p in opt.param_groups[1]['params']} == head
+    assert sum(len(g['params']) for g in opt.param_groups) == len(list(net.parameters()))
+    for step in (1, 40, 400):
+        lr = adjust_learning_rate(10, 50, 1e-4, opt, 20, step)
+        assert opt.param_groups[0]['lr'] == lr
+        assert opt.param_groups[1]['lr'] == pytest.approx(100.0 * lr)
+    one = torch.optim.AdamW(net.parameters(), lr=0)       # other models: one group, unchanged
+    assert adjust_learning_rate(10, 50, 1e-4, one, 20, 40) == one.param_groups[0]['lr']
+
+
+def test_Q19b_suite_config_matches_ips66_training_and_the_chosen_design():
+    a, b = make_conf('ddr_ips66', 42), make_conf('ddr_count64', 42)
+    for k in ('n_epoch', 'n_epoch_warmup', 'lr', 'wd', 'B', 'img_size', 'n_class',
+              'task_type', 'pretrained', 'dataset', 'eps'):
+        assert a.get(k) == b.get(k), k
+    assert (b.head_lr_mult, b.stop_rule, b.regions, b.get('gate', False)) == (100.0, 'integer', 1, False)
+
+
+def test_Q19c_one_epoch_and_evaluation_through_the_suite(tmp_path):
+    from ips_suite.training.epoch import IMAGE_MODELS, run_epoch
+    from ips_suite.training.schedule import adjust_learning_rate        # noqa: F401
+    from ips_suite.evaluation.metrics import IPSLoss, compute_metrics
+    assert 'count' in IMAGE_MODELS
+    conf, net = small(head_lr_mult=100.0, stop_rule='integer', max_windows=6)
+    conf.n_epoch, conf.n_epoch_warmup, conf.lr = 2, 1, 1e-3
+    X = torch.stack([image(s) for s in range(6)]).float()
+    y = torch.tensor([0, 1, 2, 3, 4, 0])
+    net = net.float()
+    loader = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(X, y, torch.arange(6)), batch_size=3)
+    opt = torch.optim.AdamW(net.optim_groups(conf), lr=0, weight_decay=conf.wd)
+    before = {n: p.detach().clone() for n, p in net.named_parameters()}
+    tr = run_epoch(net, loader, conf, torch.device('cpu'), opt, 0, IPSLoss(conf.eps), True)
+    moved = [n for n, p in net.named_parameters() if not torch.equal(p, before[n])]
+    assert any(n.startswith('verifier') for n in moved) and any(n.startswith('scanner') for n in moved)
+    assert 'theta0' in moved
+    assert opt.param_groups[1]['lr'] == pytest.approx(100 * opt.param_groups[0]['lr'])
+    ev = run_epoch(net, loader, conf, torch.device('cpu'), None, 0, IPSLoss(conf.eps), True, collect=True)
+    assert len(ev['y_true']) == 6 and np.allclose(np.asarray(ev['y_prob']).sum(1), 1, atol=1e-5)
+    M = net.max_windows
+    assert ev['coords'].shape == (6, M, 3) and ev['attn'].shape == (6, M)
+    assert ev['maps'].shape == (6, net.G * net.G)
+    for r, c in zip(ev['support'], ev['coords']):
+        assert (c[:, 0] >= 0).sum() == r['windows'] <= M
+    m = compute_metrics(ev['y_true'], ev['y_pred'], ev['y_prob'], 'ordinal')
+    assert 'kappa' in m
+
+
+def test_Q19d_record_and_explanation_follow_the_selection():
+    _, net = small(stop_rule='integer')
+    net.eval()
+    x = image(3)
+    s = net.select(x)
+    r = net.record_row(s)
+    w = (r['coords'][:, 0] >= 0).sum()
+    assert w == s.n_order
+    for j in range(w):
+        ce = s.cells[j]
+        assert r['weights'][j] == pytest.approx(float(s.q[:, ce[:, 0], ce[:, 1]].sum()), rel=1e-5)
+    assert np.allclose(r['map'].reshape(net.G, net.G), np.where(s.read[None], s.q, s.p).sum(0), atol=1e-6)
+    m, g = net.explain(x)
+    assert m.shape == (net.S, net.S) and 0 <= m.min() and m.max() <= 1
+    assert g == net.predict(x)[0]
+    lp = net(x.unsqueeze(0))
+    assert int(lp.argmax()) == g

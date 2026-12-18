@@ -11,6 +11,7 @@ from ips_suite.models.indexer import IndexerNet
 from ips_suite.models.reference import BaselineNet, MILNet
 from ips_suite.models.selector import SelectorNet
 from ips_suite.models.support import SupportNet
+from ips_suite.models.count import CountNet
 
 
 def build_model(conf, device):
@@ -26,6 +27,8 @@ def build_model(conf, device):
         return SupportNet(conf, device).to(device)
     if conf.model == 'mil':
         return MILNet(conf, device).to(device)
+    if conf.model == 'count':
+        return CountNet(conf, device).to(device)
     raise ValueError(conf.model)
 
 
@@ -52,6 +55,14 @@ def cost_report(conf, net, verbose=True):
         c.update(n_candidates=int(net.G ** 2), explore_px=hw, explore_encoded_px=0,
                  exploit_px_max=int(n_max * net.p ** 2), patch_bytes=0,
                  feature_maps=f"{net.p}px->{net.encoder.feature_map_size(net.p)}x{net.encoder.feature_map_size(net.p)}")
+    elif conf.model == 'count':
+        # the scanner reads every pixel; the verifier reads windows of
+        # (win + 2 halo) cells, as many as the stop needs, up to max_windows
+        side = (net.k + 2 * net.halo_cells) * net.cell
+        n_max = net.max_windows or (net.G - net.k + 1) ** 2
+        c.update(n_candidates=int(net.G ** 2), explore_px=hw, explore_encoded_px=0,
+                 exploit_px_max=int(n_max * side ** 2), patch_bytes=0,
+                 feature_maps=f"{side}px->{side // net.cell}x{side // net.cell}")
     elif conf.model == 'mil':
         p = net.p
         c.update(n_candidates=int(net.spec.N), explore_px=0, explore_encoded_px=0,
@@ -105,7 +116,7 @@ def efficiency_profile(conf, net):
     img = torch.randn(conf.n_chan_in, conf.img_size, conf.img_size, device=device)
     try:
         with torch.no_grad():
-            if conf.model in ('baseline', 'mil', 'support'):
+            if conf.model in ('baseline', 'mil', 'support', 'count'):
                 with FlopCounterMode(display=False) as fc:
                     net(img.unsqueeze(0))
                 out['gflops_infer'] = fc.get_total_flops() / 1e9
