@@ -807,11 +807,14 @@ def test_Q19a_schedule_sets_every_group_with_its_multiplier():
 
 
 def test_Q19b_suite_config_matches_ips66_training_and_the_chosen_design():
-    a, b = make_conf('ddr_ips66', 42), make_conf('ddr_count64', 42)
-    for k in ('n_epoch', 'n_epoch_warmup', 'lr', 'wd', 'B', 'img_size', 'n_class',
-              'task_type', 'pretrained', 'dataset', 'eps'):
-        assert a.get(k) == b.get(k), k
-    assert (b.head_lr_mult, b.stop_rule, b.regions, b.get('gate', False)) == (100.0, 'integer', 1, False)
+    a = make_conf('ddr_ips66', 42)
+    for name, empty in (('ddr_count64', False), ('ddr_count64e', True)):
+        b = make_conf(name, 42)
+        for k in ('n_epoch', 'n_epoch_warmup', 'lr', 'wd', 'B', 'img_size', 'n_class',
+                  'task_type', 'pretrained', 'dataset', 'eps'):
+            assert a.get(k) == b.get(k), k
+        assert (b.head_lr_mult, b.stop_rule, b.regions, b.get('gate', False)) == (100.0, 'integer', 1, False)
+        assert bool(b.get('empty_loss', False)) == empty
 
 
 def test_Q19c_one_epoch_and_evaluation_through_the_suite(tmp_path):
@@ -860,3 +863,64 @@ def test_Q19d_record_and_explanation_follow_the_selection():
     assert g == net.predict(x)[0]
     lp = net(x.unsqueeze(0))
     assert int(lp.argmax()) == g
+
+
+# ---------------------------------------------------------------- Q20
+# Empty-image loss: a grade-0 image adds -log P(X = 0) = N (Poisson count).
+
+@pytest.mark.parametrize('regions', [1, 2])
+def test_Q20a_two_pass_gradient_with_the_empty_loss_equals_whole_graph(regions):
+    conf, net = small(rho=0.4, enc_chunk=2, max_windows=5, empty_loss=True, regions=regions)
+    set_prior_bias(net, -2.0)
+    net.train()
+    imgs = torch.stack([image(i) for i in range(4)])
+    lab = torch.tensor([0, 2, 0, 4])
+    net.reseed(7)
+    sels = [net.select(x) for x in imgs]
+    net.zero_grad(set_to_none=True)
+    ref_loss = net.loss_reference(imgs, lab, sels)
+    ref_loss.backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    net.reseed(7)
+    _, loss = net.step(imgs, lab, train=True)
+    got = _grads(net)
+    assert abs(float(loss) - float(ref_loss)) < 1e-9
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+def test_Q20b_empty_loss_adds_the_count_of_grade0_images_only():
+    imgs = torch.stack([image(i) for i in range(4)])
+    lab = torch.tensor([0, 2, 0, 4])
+    out = {}
+    for on in (False, True):
+        _, net = small(seed=1, rho=0.0, max_windows=5, empty_loss=on)
+        set_prior_bias(net, -2.0)
+        net.train()
+        net.reseed(3)
+        sels = [net.select(x) for x in imgs]
+        net.reseed(3)
+        _, loss = net.step(imgs, lab, train=True)
+        out[on] = (float(loss), [float(np.sum(s.N)) for s in sels])
+    N = out[True][1]
+    assert out[True][0] - out[False][0] == pytest.approx((N[0] + N[2]) / 4, rel=1e-9)
+
+
+def test_Q20c_empty_loss_lowers_the_count_of_an_empty_image():
+    """One gradient step on a grade-0 image lowers its count more with the
+    loss than without."""
+    x = image(5).unsqueeze(0)
+    lab = torch.tensor([0])
+    drop = {}
+    for on in (False, True):
+        _, net = small(seed=2, rho=0.0, max_windows=3, empty_loss=on)
+        set_prior_bias(net, -1.0)
+        net.train()
+        n0 = float(np.sum(net.select(x[0]).N))
+        opt = torch.optim.SGD(net.parameters(), lr=1e-2)
+        opt.zero_grad()
+        net.step(x, lab, train=True)
+        opt.step()
+        drop[on] = n0 - float(np.sum(net.select(x[0]).N))
+    assert drop[True] > drop[False] and drop[True] > 0

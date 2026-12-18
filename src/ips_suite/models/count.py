@@ -179,6 +179,12 @@ class CountNet(nn.Module):
         # 'grade'): 'grade', the grade cannot change; 'complete', with
         # probability >= 1 - alpha no lesion is left in the unread cells
         # (the unread count X is a whole number: P(X >= 1) <= integer_tail)
+        # empty-image loss (2026-12-18, ddr_count64 diverged: the count had no
+        # anchor on real images and grew to thousands): a grade-0 image has no
+        # lesion, so its total count X is 0. Under the Poisson model of the
+        # count with mean N, -log P(X = 0) = N: the loss adds N (summed over
+        # the K counts) for every grade-0 image, with weight 1, nothing to tune.
+        self.empty_loss = bool(conf.get('empty_loss', False))
         self.stop_target = str(conf.get('stop_target', 'grade'))
         if self.stop_target not in ('grade', 'complete'):
             raise ValueError("stop_target must be 'grade' or 'complete'")
@@ -558,6 +564,8 @@ class CountNet(nn.Module):
         for x, y, s in zip(imgs, labels, sels):
             N, cal = self.counts_graph(x, s)
             tot = tot + (-self.log_probs(self.severity(N))[int(y)] + cal)
+            if self.empty_loss and int(y) == 0:
+                tot = tot + N.sum()
             if self.gate:
                 z = self.scan_tile(x, 0, self.G, 0, self.G)[self.T]
                 lg = torch.logsumexp(z.flatten(), 0) + self.gate_b
@@ -585,6 +593,9 @@ class CountNet(nn.Module):
         lp = self.log_probs(self.severity(Nl))
         B = len(imgs)
         nll = -lp[torch.arange(B, device=lp.device), labels.to(lp.device)].mean()
+        if self.empty_loss:                             # -log P(no lesion) = N, grade-0 images
+            empty = (labels.to(self.device) == 0).double()
+            nll = nll + (empty * Nl.sum(1)).mean()
         gate_loss = 0.0
         if self.gate:                                   # the gate's LSE as a leaf, as N
             Ll = torch.tensor([s.gate_lse for s in sels], device=self.device, dtype=torch.float64,

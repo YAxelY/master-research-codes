@@ -352,3 +352,9 @@ COUNT = dict(cell=8, win_cells=8, ver_halo_cells=2, scorer_width=32, scorer_dept
              alpha=0.01, rho=0.05, logit_mult=100.0, cal_norm='sum',
              head_lr_mult=100.0, stop_rule='integer', scales=[64])
 reg('ddr_count64', DDR_BASE, 'count', 'count', 'CountNet, windows of 64 (96 read)', **COUNT)
+# amendment of 2026-12-18: ddr_count64 diverged (count grew to about 3000 by
+# epoch 12, every image graded 0): nothing anchored the count to real
+# lesions. A grade-0 image has no lesion: its loss adds -log P(X = 0) = N
+# (Poisson count), weight 1 (design v4 §8e).
+reg('ddr_count64e', DDR_BASE, 'count', 'count', 'CountNet with the empty-image loss',
+    empty_loss=True, **COUNT)
