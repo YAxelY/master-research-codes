@@ -23,7 +23,8 @@ ANALYSIS_NOTEBOOK = REPO / 'ips-suite-v3-analysis.ipynb'
 ANALYSIS_FILES = ['aggregate-ips-suite-v3.py', 'analysis/registry.json', 'analysis/run_analysis.py',
                   'analysis/probe_lib.py', 'analysis/probe_common.py', 'analysis/probe_costs.py',
                   'analysis/probe_positions.py', 'analysis/probe_indexer.py',
-                  'analysis/probe_support.py', 'analysis/probe_refute.py', 'analysis/probe_count.py']
+                  'analysis/probe_support.py', 'analysis/probe_refute.py', 'analysis/probe_count.py',
+                  'analysis/probe_ddr.py']
 MODULE_ORDER = [
     '__init__',
     'config/__init__', 'config/environment', 'config/experiments',

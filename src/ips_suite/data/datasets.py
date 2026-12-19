@@ -372,7 +372,7 @@ def build_loader(conf, ds, train):
     # The baseline takes one optimiser step per DataLoader batch; the patch
     # models gather B_seq images at a time until they have B. Both therefore
     # train with the same batch of B = 16.
-    bs = conf.B if conf.model in ('baseline', 'mil', 'support') else conf.B_seq
+    bs = conf.B if conf.model in ('baseline', 'mil', 'support', 'count') else conf.B_seq
     g = torch.Generator()
     g.manual_seed(int(conf.seed))
     return DataLoader(ds, batch_size=bs, shuffle=train, generator=g,

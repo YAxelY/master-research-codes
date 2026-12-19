@@ -924,3 +924,103 @@ def test_Q20c_empty_loss_lowers_the_count_of_an_empty_image():
         opt.step()
         drop[on] = n0 - float(np.sum(net.select(x[0]).N))
     assert drop[True] > drop[False] and drop[True] > 0
+
+
+# ---------------------------------------------------------------- Q21
+# Training read floor and the delayed empty-image loss.
+
+def test_Q21a_training_reads_at_least_the_floor_and_evaluation_is_unchanged():
+    """A grade far above the count (the stop holds before any read): in
+    training the floor's windows are read, then the stop ends at once; in
+    evaluation nothing is read, as without the floor."""
+    x = image(4)
+    _, net = small(stop_rule='integer', train_min_windows=3, rho=0.0)
+    _, ref = small(stop_rule='integer', rho=0.0)
+    ref.load_state_dict(net.state_dict())
+    for n in (net, ref):
+        set_prior_bias(n, -6.0)
+        with torch.no_grad():
+            n.theta0.fill_(50.0)
+    net.train(), ref.train()
+    net.reseed(0), ref.reseed(0)
+    assert net.select(x).n_order == 3 and ref.select(x).n_order == 0
+    net.eval(), ref.eval()
+    assert net.select(x).n_order == ref.select(x).n_order == 0
+
+
+@pytest.mark.parametrize('seed', [0, 1])
+def test_Q21b_after_the_floor_the_stop_is_the_first_prefix_where_the_rule_holds(seed):
+    _, net = small(seed=seed, enc_chunk=2, stop_rule='integer', train_min_windows=2, rho=0.0)
+    set_prior_bias(net, -3.0)
+    x = image(20 + seed)
+    with torch.no_grad():
+        N0 = torch.as_tensor(net.region_sum(net.prior(x).numpy()))
+        net.theta0.fill_(float(net.severity(N0 + 0.3)))
+    net.train()
+    net.reseed(0)
+    s = net.select(x)
+    assert s.n_order >= 2 and not s.capped
+    p, q = s.p, s.q
+    read = np.zeros((net.G, net.G), bool)
+    for j in range(s.n_order + 1):
+        if j >= 2:
+            N = _by_region(net, np.where(read[None], q, p))
+            mu = _by_region(net, p * (~read)[None])
+            assert _stop_rule_int(net, N, mu) == (j == s.n_order), j
+        if j < s.n_order:
+            ce = s.cells[j]
+            read[ce[:, 0], ce[:, 1]] = True
+
+
+def test_Q21c_two_pass_gradient_with_the_floor_equals_whole_graph():
+    conf, net = small(rho=0.4, enc_chunk=2, max_windows=6, empty_loss=True,
+                      stop_rule='integer', train_min_windows=3)
+    set_prior_bias(net, -6.0)
+    net.train()
+    imgs = torch.stack([image(i) for i in range(3)])
+    lab = torch.tensor([0, 2, 4])
+    net.reseed(7)
+    sels = [net.select(x) for x in imgs]
+    assert all(s.n_order >= 3 for s in sels)
+    net.zero_grad(set_to_none=True)
+    ref_loss = net.loss_reference(imgs, lab, sels)
+    ref_loss.backward()
+    ref = _grads(net)
+    net.zero_grad(set_to_none=True)
+    net.reseed(7)
+    _, loss = net.step(imgs, lab, train=True)
+    got = _grads(net)
+    assert abs(float(loss) - float(ref_loss)) < 1e-9
+    for n in ref:
+        assert torch.allclose(got[n], ref[n], atol=1e-10, rtol=1e-7), n
+
+
+def test_Q21d_empty_loss_starts_at_its_epoch():
+    imgs = torch.stack([image(i) for i in range(2)])
+    lab = torch.tensor([0, 3])
+    losses = {}
+    for ep in (0, 1, 2):
+        _, net = small(seed=1, rho=0.0, max_windows=4, empty_loss=True, empty_from_epoch=2)
+        _, off = small(seed=1, rho=0.0, max_windows=4)
+        off.load_state_dict(net.state_dict())
+        vals = []
+        for n in (net, off):
+            set_prior_bias(n, -2.0)
+            n.train()
+            n.set_epoch(ep)
+            n.reseed(3)
+            vals.append(float(n.step(imgs, lab, train=True)[1]))
+        losses[ep] = vals[0] - vals[1]
+    assert losses[0] == losses[1] == 0.0 and losses[2] > 0
+
+
+def test_Q19e_count_trains_with_batches_of_B_like_the_other_image_models():
+    """ddr_count64 and ddr_count64e ran with batches of B_seq = 4 (the loader
+    did not list 'count'); every image model must get B = 16."""
+    from ips_suite.data.datasets import build_loader
+    from ips_suite.training.epoch import IMAGE_MODELS
+    ds = torch.utils.data.TensorDataset(torch.zeros(40, 1))
+    for name in ('ddr_count64e', 'ddr_sup64'):
+        conf = make_conf(name, 42)
+        assert conf.model in IMAGE_MODELS
+        assert build_loader(conf, ds, train=True).batch_size == conf.B == 16

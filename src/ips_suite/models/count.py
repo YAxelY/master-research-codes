@@ -185,6 +185,13 @@ class CountNet(nn.Module):
         # count with mean N, -log P(X = 0) = N: the loss adds N (summed over
         # the K counts) for every grade-0 image, with weight 1, nothing to tune.
         self.empty_loss = bool(conf.get('empty_loss', False))
+        # the empty-image loss counts from this epoch on (0: from the start)
+        self.empty_from_epoch = int(conf.get('empty_from_epoch', 0))
+        # training only: read at least this many windows per image before the
+        # stop may end the reading (the verifier always gets examples; the
+        # stop at inference is unchanged). 0: off. (2026-12-18: on DDR the
+        # stop ended reading before any window and the model never recovered)
+        self.train_min_windows = int(conf.get('train_min_windows', 0))
         self.stop_target = str(conf.get('stop_target', 'grade'))
         if self.stop_target not in ('grade', 'complete'):
             raise ValueError("stop_target must be 'grade' or 'complete'")
@@ -470,7 +477,8 @@ class CountNet(nn.Module):
         mu = N.copy()
         R = self.R
         n_read, stopped = len(win_rc), read_all
-        if gated or (not read_all and self.stop_ok(N, Vt, mu)):
+        floor = self.train_min_windows if self.training else 0
+        if gated or (not read_all and floor == 0 and self.stop_ok(N, Vt, mu)):
             n_read, stopped = 0, True
         j = 0
         while j < n_read:
@@ -486,7 +494,8 @@ class CountNet(nn.Module):
                     np.add.at(N, idx, (q[:, ce[:, 0], ce[:, 1]] - pc).ravel())
                     np.add.at(Vt, idx, -(pc * (1 - pc)).ravel())
                     np.add.at(mu, idx, -pc.ravel())
-                if not read_all and self.stop_ok(N, np.maximum(Vt, 0), np.maximum(mu, 0)):
+                if not read_all and j + m + 1 >= floor and \
+                        self.stop_ok(N, np.maximum(Vt, 0), np.maximum(mu, 0)):
                     hit = j + m + 1
                     break
             if hit is not None:
@@ -564,7 +573,7 @@ class CountNet(nn.Module):
         for x, y, s in zip(imgs, labels, sels):
             N, cal = self.counts_graph(x, s)
             tot = tot + (-self.log_probs(self.severity(N))[int(y)] + cal)
-            if self.empty_loss and int(y) == 0:
+            if self.empty_loss and int(y) == 0 and getattr(self, '_epoch', 0) >= self.empty_from_epoch:
                 tot = tot + N.sum()
             if self.gate:
                 z = self.scan_tile(x, 0, self.G, 0, self.G)[self.T]
@@ -593,7 +602,7 @@ class CountNet(nn.Module):
         lp = self.log_probs(self.severity(Nl))
         B = len(imgs)
         nll = -lp[torch.arange(B, device=lp.device), labels.to(lp.device)].mean()
-        if self.empty_loss:                             # -log P(no lesion) = N, grade-0 images
+        if self.empty_loss and getattr(self, '_epoch', 0) >= self.empty_from_epoch:   # -log P(no lesion) = N, grade 0
             empty = (labels.to(self.device) == 0).double()
             nll = nll + (empty * Nl.sum(1)).mean()
         gate_loss = 0.0
@@ -638,7 +647,7 @@ class CountNet(nn.Module):
                         sur = sur + (g[:, ce[:, 0], ce[:, 1]] * qc[m][:, ce[:, 0] - r, ce[:, 1] - c]).sum()
                 if torch.is_tensor(sur):
                     sur.backward()
-        loss = float(nll) + float(gate_loss) + cal_tot / B
+        loss = float(nll.detach()) + float(gate_loss) + cal_tot / B
         return lp.detach().float(), torch.tensor(loss, dtype=torch.float64)
 
     @torch.no_grad()

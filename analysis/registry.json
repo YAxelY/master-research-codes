@@ -351,5 +351,18 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "probe-ddr": {
+    "description": "design v4 \u00a78f: short DDR probe of CountNet training (2000 train / 500 val images, 5 epochs, batch 16): control (ddr_count64e), training read floor 8, score multiplier 10, empty-image loss from epoch 2, floor + multiplier, floor without the empty loss; count and windows by grade per epoch, validation kappa; reading rule in the script",
+    "needs": [],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_ddr.py",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }
