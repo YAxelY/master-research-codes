@@ -30,7 +30,8 @@ os.environ.setdefault('IPS_DDR_GEOMETRY', 'retina')
 # no image cache: the probe keeps a part of each split by cutting ds.items,
 # and a cache built on the full list would pair images with the wrong labels
 os.environ['IPS_CACHE_DIR'] = ''
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))        # /kaggle/working
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))  # the repository
 
 import numpy as np                                                       # noqa: E402
 import torch                                                             # noqa: E402
