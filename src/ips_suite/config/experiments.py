@@ -123,6 +123,10 @@ reg('ddr_h224_28_tc', DDR_BASE, 'hierarchical', 'patch', 'same, coarse zones tra
     cascade=[224, 28], M_keep=[4], train_coarse=4)
 # other controls
 reg('ddr_base224', DDR_BASE, 'baseline', 'base', 'image at quarter resolution', baseline_size=224)
+# gate of design v5 (2026-12-20): does resolution above 896 help the full
+# image? Same settings as ddr_base896, images loaded and read at 1344 px.
+reg('ddr_base1344', dict(DDR_BASE, img_size=1344), 'baseline', 'gate',
+    'full image at 1.5x resolution', baseline_size=1344)
 reg('ddr_ms128_64_rs', DDR_BASE, 'selector', 'ms', 'MS-IPS, 64 px upsampled to 128',
     scales=[128, 64], encode_px=[None, 128])
 reg('ddr_h224lr_56_tc', DDR_BASE, 'hierarchical', 'lowres', 'coarse stage at 112 px',
