@@ -62,6 +62,17 @@ class SelectorNet(nn.Module):
         else:
             raise ValueError(f"projector: {self.projector_kind}")
 
+        # analytic patch descriptors beside the encoder features (design of
+        # 2026-12-20); the projection starts at zero, so at initialisation the
+        # model is the model without them
+        self.patch_features = bool(conf.get('patch_features', False))
+        if self.patch_features:
+            from ips_suite.models.descriptors import N_DESC
+            self.feat_norm = nn.BatchNorm1d(N_DESC)
+            self.feat_proj = nn.Linear(N_DESC, conf.D)
+            nn.init.zeros_(self.feat_proj.weight)
+            nn.init.zeros_(self.feat_proj.bias)
+
         self.use_scale_emb = (len(self.scales) > 1
                               and bool(conf.get('use_scale_emb', True)))
         self.scale_emb = (ScaleEmbedding(conf.D, len(self.scales))
@@ -119,7 +130,11 @@ class SelectorNet(nn.Module):
             if not bool(mask.any()):
                 continue
             sub   = coords[mask]
-            feats = self.projector(self.encoder(self.patches(img, sub[:, 1:], sid)))
+            x     = self.patches(img, sub[:, 1:], sid)
+            feats = self.projector(self.encoder(x))
+            if self.patch_features:
+                from ips_suite.models.descriptors import patch_descriptors
+                feats = feats + self.feat_proj(self.feat_norm(patch_descriptors(x)))
             if self.scale_emb is not None:
                 feats = self.scale_emb(feats, sub[:, 0])
             if out is None:

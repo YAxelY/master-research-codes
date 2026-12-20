@@ -29,31 +29,59 @@ Not in this version (see the design document): reading the image in tiles,
 the indexer gradient on windows only, augmentation of patches only.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ips_suite.models.selector import SelectorNet
 
-STRIDE = 8                      # output stride of the indexer, px
+STRIDE = 8                      # default output stride of the indexer, px (one cell)
+
+# Layouts of the indexer: (cell px, receptive field px) -> layers (stride,
+# dilation, kernel). The cell is the CENTRE (where a score is placed, how finely
+# a patch can be centred); the receptive field is the CONTEXT (which pixels the
+# score depends on). (8, 111) is the indexer of ddr_idx66, layer for layer.
+# Design of the sweep: own-work/designs/2026-12-20_indexer-v1b (2026-12-20).
+LAYOUTS = {
+    (4, 111):  [(2, 1, 3), (2, 1, 3), (1, 1, 3), (1, 2, 3), (1, 4, 3), (1, 6, 3)],
+    (8, 111):  [(2, 1, 3), (2, 1, 3), (2, 1, 3), (1, 2, 3), (1, 4, 3)],
+    (16, 111): [(2, 1, 3), (2, 1, 3), (2, 1, 3), (1, 2, 3), (1, 3, 3), (2, 1, 3)],
+    (32, 111): [(2, 1, 3), (2, 1, 3), (2, 1, 3), (1, 1, 3), (1, 2, 3), (2, 1, 3), (2, 1, 3)],
+    (8, 15):   [(2, 1, 3), (2, 1, 3), (2, 1, 3), (1, 1, 1), (1, 1, 1)],
+    (8, 47):   [(2, 1, 3), (2, 1, 3), (2, 1, 3), (1, 2, 3), (1, 1, 1)],
+}
+
+
+def layout_stride_rf(layout):
+    """Output stride and receptive field (px) of a layout."""
+    jump, rf = 1, 1
+    for st, d, k in layout:
+        rf += (k - 1) * d * jump
+        jump *= st
+    return jump, rf
 
 
 class Indexer(nn.Module):
-    """3 strided convolutions (stride 8) and 2 dilated ones (dilation 2 and 4):
-    receptive field 111 px. One score per 8 x 8 cell."""
+    """A few convolutions, one score per cell. Default (cell 8, context 111):
+    3 strided convolutions (stride 8) and 2 dilated ones (dilation 2 and 4)."""
 
-    def __init__(self, widths=(16, 32, 64), n_in=3):
+    def __init__(self, widths=(16, 32, 64), n_in=3, cell=STRIDE, context=111):
         super().__init__()
-        c1, c2, c3 = widths
+        if (cell, context) not in LAYOUTS:
+            raise ValueError(f"indexer layout (cell {cell}, context {context}) not in {sorted(LAYOUTS)}")
+        layout = LAYOUTS[(cell, context)]
+        self.cell, self.context = layout_stride_rf(layout)
+        layers, i_ch = [], n_in
+        for j, (st, d, k) in enumerate(layout):
+            o = widths[min(j, len(widths) - 1)]
+            layers += [nn.Conv2d(i_ch, o, k, st, padding=(d if k == 3 else 0), dilation=d, bias=False),
+                       nn.BatchNorm2d(o), nn.ReLU(inplace=True)]
+            i_ch = o
+        self.body = nn.Sequential(*layers, nn.Conv2d(i_ch, 1, 1))
 
-        def block(i, o, s=1, d=1):
-            return [nn.Conv2d(i, o, 3, s, padding=d, dilation=d, bias=False),
-                    nn.BatchNorm2d(o), nn.ReLU(inplace=True)]
-        self.body = nn.Sequential(*block(n_in, c1, 2), *block(c1, c2, 2), *block(c2, c3, 2),
-                                  *block(c3, c3, 1, 2), *block(c3, c3, 1, 4),
-                                  nn.Conv2d(c3, 1, 1))
-
-    def forward(self, x):                       # (B, C, H, W) -> (B, H/8, W/8)
+    def forward(self, x):                       # (B, C, H, W) -> (B, H/cell, W/cell)
         return self.body(x)[:, 0]
 
 
@@ -63,11 +91,20 @@ class IndexerNet(SelectorNet):
         if len(conf.scales) != 1:
             raise ValueError("IndexerNet: one patch size")
         super().__init__(conf, device)
-        self.indexer = Indexer(tuple(conf.get('indexer_widths', (16, 32, 64))), conf.n_chan_in)
+        self.indexer = Indexer(tuple(conf.get('indexer_widths', (16, 32, 64))), conf.n_chan_in,
+                               cell=int(conf.get('idx_cell', STRIDE)),
+                               context=int(conf.get('idx_context', 111)))
+        self.stride = self.indexer.cell
         self.positions = conf.get('positions', 'free')               # 'free' | 'grid'
         if self.positions not in ('free', 'grid'):
             raise ValueError(f"positions: {self.positions}")
-        self.nms_cells = int(conf.get('nms_cells', 5))               # odd window of local maxima
+        if conf.get('nms_px') is not None:
+            # minimum spacing between two centres, px: a window of n cells
+            # keeps maxima (n // 2 + 1) cells apart; 24 px = the 5 cells of 8 px
+            # of ddr_idx66
+            self.nms_cells = 2 * math.ceil(float(conf.nms_px) / self.stride) - 1
+        else:
+            self.nms_cells = int(conf.get('nms_cells', 5))           # odd window of local maxima
         self.n_explore = int(conf.get('n_explore', 16))
         self.warmup_epochs = int(conf.get('idx_warmup_epochs', 2))
         self.epoch = 0
@@ -92,7 +129,7 @@ class IndexerNet(SelectorNet):
 
     def cells_of(self, rc, shape):
         """Cell holding the centre of each patch (top-left rc (n, 2))."""
-        c = torch.div(rc + self.p // 2, STRIDE, rounding_mode='floor')
+        c = torch.div(rc + self.p // 2, self.stride, rounding_mode='floor')
         return torch.stack([c[:, 0].clamp(0, shape[0] - 1), c[:, 1].clamp(0, shape[1] - 1)], 1)
 
     def _with_sid(self, rc):
@@ -102,8 +139,8 @@ class IndexerNet(SelectorNet):
         """k local maxima of the score map s (h, w) among the cells whose patch,
         centred on the cell centre, lies inside the image. Top-left corners."""
         p, h = self.p, self.p // 2
-        cy = torch.arange(s.shape[0], device=s.device) * STRIDE + STRIDE // 2
-        cx = torch.arange(s.shape[1], device=s.device) * STRIDE + STRIDE // 2
+        cy = torch.arange(s.shape[0], device=s.device) * self.stride + self.stride // 2
+        cx = torch.arange(s.shape[1], device=s.device) * self.stride + self.stride // 2
         inside = (((cy >= h) & (cy - h + p <= H))[:, None]
                   & ((cx >= h) & (cx - h + p <= W))[None, :])
         n = self.nms_cells
@@ -112,8 +149,8 @@ class IndexerNet(SelectorNet):
         k = min(k, int(loc.sum()))
         top = flat.topk(k).indices
         w = s.shape[1]
-        return torch.stack([top // w * STRIDE + STRIDE // 2 - h,
-                            top % w * STRIDE + STRIDE // 2 - h], 1)
+        return torch.stack([top // w * self.stride + self.stride // 2 - h,
+                            top % w * self.stride + self.stride // 2 - h], 1)
 
     def random_positions(self, n, H, W, device):
         """n random positions: grid candidates ('grid') or free inside the image."""

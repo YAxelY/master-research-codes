@@ -224,6 +224,23 @@ reg('ddr_idx66_grid', DDR_BASE, 'indexer', 'indexer', 'indexer, grid positions',
     positions='grid', **IDX)
 reg('ddr_idx66', DDR_BASE, 'indexer', 'indexer', 'indexer, free positions', scales=[66],
     positions='free', **IDX)
+# Indexer, second round (2026-12-20, own-work/designs/2026-12-20_indexer-v1b).
+# Each run differs from ddr_idx66 in ONE part:
+#   aggregator : ddr_idx66_cross (IPS's cross-attention transformer)
+#   centre     : ddr_idx66_c4, _c16, _c32 (cell of the indexer, px; context 111 px)
+#   context    : ddr_idx66_ctx15, _ctx47 (receptive field of the indexer, px; cell 8)
+#   descriptors: ddr_idx66_desc (analytic patch descriptors beside the features)
+# Minimum spacing between centres 24 px for every cell size (ddr_idx66: 5 cells of 8).
+reg('ddr_idx66_cross', DDR_BASE, 'indexer', 'indexer2', 'indexer, IPS aggregator', scales=[66],
+    positions='free', **dict(IDX, aggregator='cross'))
+for _c in (4, 16, 32):
+    reg(f'ddr_idx66_c{_c}', DDR_BASE, 'indexer', 'indexer2', f'indexer, centre {_c} px', scales=[66],
+        positions='free', idx_cell=_c, nms_px=24, **IDX)
+for _r in (15, 47):
+    reg(f'ddr_idx66_ctx{_r}', DDR_BASE, 'indexer', 'indexer2', f'indexer, context {_r} px', scales=[66],
+        positions='free', idx_context=_r, **IDX)
+reg('ddr_idx66_desc', DDR_BASE, 'indexer', 'indexer2', 'indexer, patch descriptors', scales=[66],
+    positions='free', patch_features=True, **IDX)
 
 
 # ------------------------------------------------------------------ ablations
