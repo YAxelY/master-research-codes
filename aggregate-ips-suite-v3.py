@@ -86,6 +86,16 @@ PAIRS = [
     # design v3 (2026-12-16): sparse support with the floor
     ('ddr_sup64f', 'ddr_ips66_orig', 'sparse support (floor) against IPS as the original code'),
     ('ddr_sup64f', 'ddr_base896', 'sparse support (floor) against the full image'),
+    # indexer second round (2026-12-20): one part changed against idx66
+    ('ddr_idx66_cross', 'ddr_idx66', 'aggregator: cross-attention against gated'),
+    ('ddr_idx66_c4', 'ddr_idx66', 'centre cell 4 px against 8 px'),
+    ('ddr_idx66_c16', 'ddr_idx66', 'centre cell 16 px against 8 px'),
+    ('ddr_idx66_c32', 'ddr_idx66', 'centre cell 32 px against 8 px'),
+    ('ddr_idx66_ctx15', 'ddr_idx66', 'indexer context 15 px against 111 px'),
+    ('ddr_idx66_ctx47', 'ddr_idx66', 'indexer context 47 px against 111 px'),
+    ('ddr_idx66_desc', 'ddr_idx66', 'analytic patch descriptors on against off'),
+    ('ddr_idx66_cross', 'ddr_ips66', 'cross aggregator indexer against IPS'),
+    ('ddr_idx66_c16', 'ddr_ips66', 'centre cell 16 px indexer against IPS'),
 ]
 
 
