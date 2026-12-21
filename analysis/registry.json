@@ -438,5 +438,22 @@
       "ddr_base448,ddr_base896,ddr_ips66,ddr_idx66_c16"
     ],
     "outputs": "{out}"
+  },
+  "glance-maps": {
+    "description": "evidence maps of the glance against the lesion masks and the judge",
+    "needs": [
+      "artifacts/ddr_idx66_c16_glance/checkpoints"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_glance_maps.py",
+      "--artifacts",
+      "{artifacts}",
+      "--out",
+      "{out}"
+    ],
+    "outputs": "{out}"
   }
 }
