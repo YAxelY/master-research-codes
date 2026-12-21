@@ -25,6 +25,12 @@ During the first `idx_warmup_epochs` training epochs the M positions are drawn
 at random (the indexer still learns from them); evaluation always uses the
 indexer.
 
+Glance (`glance`, design of 2026-12-21, own-work/designs/2026-12-21_glance-judge):
+the indexer also predicts, at every cell, the evidence values the evidence head
+gives to the 66 px patch centred there. Teacher: the same M + n_explore patches
+the distillation already encodes, so no extra encoder pass. The classifier reads
+the maps' amount, strength and spread over the whole image, detached.
+
 Not in this version (see the design document): reading the image in tiles,
 the indexer gradient on windows only, augmentation of patches only.
 """
@@ -67,7 +73,7 @@ class Indexer(nn.Module):
     """A few convolutions, one score per cell. Default (cell 8, context 111):
     3 strided convolutions (stride 8) and 2 dilated ones (dilation 2 and 4)."""
 
-    def __init__(self, widths=(16, 32, 64), n_in=3, cell=STRIDE, context=111):
+    def __init__(self, widths=(16, 32, 64), n_in=3, cell=STRIDE, context=111, n_evidence=0):
         super().__init__()
         if (cell, context) not in LAYOUTS:
             raise ValueError(f"indexer layout (cell {cell}, context {context}) not in {sorted(LAYOUTS)}")
@@ -80,9 +86,18 @@ class Indexer(nn.Module):
                        nn.BatchNorm2d(o), nn.ReLU(inplace=True)]
             i_ch = o
         self.body = nn.Sequential(*layers, nn.Conv2d(i_ch, 1, 1))
+        self.evidence = None
+        if n_evidence:
+            self.evidence = nn.Conv2d(i_ch, n_evidence, 1)
+            nn.init.constant_(self.evidence.bias, -2.0)      # as the evidence head
 
     def forward(self, x):                       # (B, C, H, W) -> (B, H/cell, W/cell)
         return self.body(x)[:, 0]
+
+    def score_and_evidence(self, x):
+        """Scores (B, h, w) and evidence maps (B, K, h, w) >= 0, one pass."""
+        t = self.body[:-1](x)
+        return self.body[-1](t)[:, 0], F.softplus(self.evidence(t))
 
 
 class IndexerNet(SelectorNet):
@@ -93,7 +108,9 @@ class IndexerNet(SelectorNet):
         super().__init__(conf, device)
         self.indexer = Indexer(tuple(conf.get('indexer_widths', (16, 32, 64))), conf.n_chan_in,
                                cell=int(conf.get('idx_cell', STRIDE)),
-                               context=int(conf.get('idx_context', 111)))
+                               context=int(conf.get('idx_context', 111)),
+                               n_evidence=self.n_evidence if self.glance else 0)
+        self._glance = None                                  # (image, statistics), used once
         self.stride = self.indexer.cell
         self.positions = conf.get('positions', 'free')               # 'free' | 'grid'
         if self.positions not in ('free', 'grid'):
@@ -110,7 +127,7 @@ class IndexerNet(SelectorNet):
         self.epoch = 0
         self.idx_opt = torch.optim.AdamW(self.indexer.parameters(),
                                          lr=float(conf.get('idx_lr', 1e-3)), weight_decay=1e-4)
-        self._kl = []
+        self._kl, self._ev = [], []
 
     # ------------------------------------------------------------ helpers
     @property
@@ -124,7 +141,9 @@ class IndexerNet(SelectorNet):
         """Mean distillation KL since the last call (None if none)."""
         out = {'indexer_kl': (sum(self._kl) / len(self._kl)) if self._kl else None,
                'indexer_steps': len(self._kl)}
-        self._kl = []
+        if self.glance:
+            out['glance_loss'] = (sum(self._ev) / len(self._ev)) if self._ev else None
+        self._kl, self._ev = [], []
         return out
 
     def cells_of(self, rc, shape):
@@ -167,9 +186,47 @@ class IndexerNet(SelectorNet):
     def index_scores(self, img):
         was = self.indexer.training
         self.indexer.eval()
-        s = self.indexer(img.unsqueeze(0).to(self.device))[0]
+        x = img.unsqueeze(0).to(self.device)
+        if self.glance:
+            s, e = self.indexer.score_and_evidence(x)
+            s = s[0]
+            self._glance = (img, self.glance_statistics(e[0]))
+        else:
+            s = self.indexer(x)[0]
         self.indexer.train(was)
         return s
+
+    def inside(self, h, w, H, W, device):
+        """Cells whose patch, centred on the cell centre, lies in the image."""
+        cy = torch.arange(h, device=device) * self.stride + self.stride // 2 - self.p // 2
+        cx = torch.arange(w, device=device) * self.stride + self.stride // 2 - self.p // 2
+        return ((cy >= 0) & (cy + self.p <= H))[:, None] & ((cx >= 0) & (cx + self.p <= W))[None, :]
+
+    @torch.no_grad()
+    def glance_statistics(self, e):
+        """Evidence maps (K, h, w) -> (3K,): amount, strength, spread over the
+        whole image, in patches' worth of evidence."""
+        from ips_suite.models.evidence import quadrant, statistics
+        _, h, w = e.shape
+        S = self.spec.img_size
+        r = torch.arange(h, device=e.device) * self.stride + self.stride // 2
+        c = torch.arange(w, device=e.device) * self.stride + self.stride // 2
+        quad = quadrant(r[:, None].expand(h, w), c[None].expand(h, w), S)
+        quad = torch.where(self.inside(h, w, S, S, e.device), quad, torch.full_like(quad, -1))
+        return statistics(e.flatten(1).t()[None], quad.flatten()[None],
+                          weight=(self.stride / self.p) ** 2)[0]
+
+    def image_context(self, img, coords):
+        quad, _ = super().image_context(img, coords)
+        if not self.glance:
+            return quad, None
+        # the pass that chose the patches already read the image; the reference
+        # held in _glance keeps its memory alive, so equal pointers = same image
+        g, self._glance = self._glance, None
+        if g is None or g[0].data_ptr() != img.data_ptr() or g[0].shape != img.shape:
+            self.index_scores(img)                       # warm-up, random selections
+            g, self._glance = self._glance, None
+        return quad, g[1]
 
     @torch.no_grad()
     def select_rc(self, img):
@@ -209,20 +266,32 @@ class IndexerNet(SelectorNet):
         for m in mods:
             m.eval()
         with torch.no_grad():
-            target = self.transf.get_logits(self.embed_coords(img, self._with_sid(allrc)).unsqueeze(0))[0]
+            emb = self.embed_coords(img, self._with_sid(allrc))
+            target = self.transf.get_logits(emb.unsqueeze(0))[0]
+            ev_target = self.evidence.values(emb).float() if self.glance else None
         for m, w in zip(mods, was):
             m.train(w)
         with torch.enable_grad():
             self.indexer.train()
-            s = self.indexer(img.unsqueeze(0).to(self.device))[0]
+            x = img.unsqueeze(0).to(self.device)
+            if self.glance:
+                s, e = self.indexer.score_and_evidence(x)
+                s, e = s[0], e[0]
+            else:
+                s = self.indexer(x)[0]
             cells = self.cells_of(allrc, s.shape)
             q = F.log_softmax(s[cells[:, 0], cells[:, 1]].float(), 0)
             loss = F.kl_div(q, F.softmax(target.float(), 0), reduction='sum')
+            self._kl.append(float(loss.detach()))
+            if self.glance:                      # what is there, on the same patches
+                ev = F.mse_loss(torch.log1p(e[:, cells[:, 0], cells[:, 1]].t().float()),
+                                torch.log1p(ev_target))
+                self._ev.append(float(ev.detach()))
+                loss = loss + ev
             self.idx_opt.zero_grad(set_to_none=True)
             loss.backward()
             self.idx_opt.step()
             self.idx_opt.zero_grad(set_to_none=True)   # the main optimiser never sees them
-        self._kl.append(float(loss.detach()))
 
     @torch.no_grad()
     def score_map(self, img):

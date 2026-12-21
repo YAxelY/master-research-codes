@@ -24,6 +24,7 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
     tot_loss, n_seen = 0.0, 0
     y_true, y_pred, y_prob, ids, coords_out = [], [], [], [], []
     attn_out, zones_out, maps_out, support_out = [], [], [], []
+    evidence_out = {}
     n_step_epoch = max(1, len(loader))
     it = epoch * n_step_epoch
     lazy = (not is_baseline) and net.loading == 'lazy'
@@ -122,6 +123,9 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
                 optimizer.step()
             if collect:     # weight of each retained patch in the final decision
                 attn_out.extend(net.transf.get_scores(emb).float().cpu().numpy())
+                if getattr(net, 'evidence', None) is not None:   # exact parts of the logits
+                    for key, v in net.evidence_report(emb).items():
+                        evidence_out.setdefault(key, []).extend(v)
         tot_loss += loss.item() * B
         n_seen += B
         prob = torch.softmax(logits.detach(), -1)
@@ -169,4 +173,5 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
         flush(it)
     return dict(loss=tot_loss / max(n_seen, 1), y_true=y_true, y_pred=y_pred,
                 y_prob=y_prob, ids=ids, coords=stack(coords_out),
-                attn=stack(attn_out), zones=stack(zones_out), maps=None, prof=prof)
+                attn=stack(attn_out), zones=stack(zones_out), maps=None, prof=prof,
+                evidence={k: np.stack(v) for k, v in evidence_out.items()} or None)

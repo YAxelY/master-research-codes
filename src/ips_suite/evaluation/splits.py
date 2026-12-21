@@ -66,6 +66,13 @@ def evaluate_split(net, ds, conf, split, criterion, save=True, tag=''):
         met['support']['needed_by_label'] = {
             str(int(c)): float(np.mean([d['needed'] for d, y in zip(sp, lab) if y == c]))
             for c in np.unique(lab)}
+    evidence = out.get('evidence')
+    if evidence:       # what moved the predicted grade: mean |part| of its logit, centred over the grades
+        pred = np.asarray(out['y_pred'])
+        size = {k: np.abs((v - v.mean(1, keepdims=True))[np.arange(len(pred)), pred]
+                          .reshape(len(pred), -1).sum(1)) for k, v in evidence.items()}
+        tot = np.maximum(sum(size.values()), 1e-12)
+        met['evidence_share'] = {k: float(np.mean(v / tot)) for k, v in size.items()}
     maps = out['maps']
     if split == 'test' and maps is None and conf.model in ('selector', 'hierarchical', 'indexer'):
         t0 = time.perf_counter()
@@ -90,5 +97,6 @@ def evaluate_split(net, ds, conf, split, criterion, save=True, tag=''):
             score_maps=(maps.astype(np.float16) if maps is not None else empty),
             candidates=(net.spec.candidates.cpu().numpy() if hasattr(net, 'spec')
                         else np.zeros((0, 3), np.int64)),
-            sizes=np.asarray(conf.scales), img_size=np.asarray(conf.img_size))
+            sizes=np.asarray(conf.scales), img_size=np.asarray(conf.img_size),
+            **{f'evidence_{k}': v.astype(np.float32) for k, v in (evidence or {}).items()})
     return met, out

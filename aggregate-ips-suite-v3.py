@@ -96,6 +96,14 @@ PAIRS = [
     ('ddr_idx66_desc', 'ddr_idx66', 'analytic patch descriptors on against off'),
     ('ddr_idx66_cross', 'ddr_ips66', 'cross aggregator indexer against IPS'),
     ('ddr_idx66_c16', 'ddr_ips66', 'centre cell 16 px indexer against IPS'),
+    # glance and judge (2026-12-21)
+    ('ddr_idx66_c16_ev', 'ddr_idx66_c16', 'evidence head on against off'),
+    ('ddr_idx66_c16_glance', 'ddr_idx66_c16_ev', 'whole-image glance on against off, same head'),
+    ('ddr_idx66_c16_glance', 'ddr_idx66_c16', 'evidence head and glance against neither'),
+    ('ddr_idx66_c16_glance', 'ddr_ips66', 'the whole design against IPS'),
+    ('ddr_idx66_c16_glance', 'ddr_base896', 'the whole design against the full image'),
+    ('ddr_ips66_ev', 'ddr_ips66', 'the evidence head on IPS'),
+    ('ddr_idx66_c16_glance', 'ddr_ips66_ev', 'the whole design against IPS with the same head'),
 ]
 
 

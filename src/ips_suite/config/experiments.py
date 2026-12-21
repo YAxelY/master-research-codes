@@ -241,6 +241,16 @@ for _r in (15, 47):
         positions='free', idx_context=_r, **IDX)
 reg('ddr_idx66_desc', DDR_BASE, 'indexer', 'indexer2', 'indexer, patch descriptors', scales=[66],
     positions='free', patch_features=True, **IDX)
+# Glance and judge (2026-12-21, own-work/designs/2026-12-21_glance-judge), on
+# ddr_idx66_c16. _ev: evidence head on the 10 patches. _glance: the same head
+# also reads evidence maps of the whole image, predicted by the indexer.
+# ddr_ips66_ev: the same head on IPS, to tell the head from the architecture.
+C16 = dict(idx_cell=16, nms_px=24, **IDX)
+reg('ddr_idx66_c16_ev', DDR_BASE, 'indexer', 'glance', 'indexer c16, evidence head', scales=[66],
+    positions='free', evidence=8, **C16)
+reg('ddr_idx66_c16_glance', DDR_BASE, 'indexer', 'glance', 'indexer c16, evidence head and glance',
+    scales=[66], positions='free', evidence=8, glance=True, **C16)
+reg('ddr_ips66_ev', DDR_BASE, 'selector', 'glance', 'IPS 66, evidence head', scales=[66], evidence=8)
 
 
 # ------------------------------------------------------------------ ablations

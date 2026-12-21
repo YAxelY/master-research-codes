@@ -21,6 +21,8 @@ def _embed_from_store(net, store, B):
     feats = net.projector(torch.cat(raws, dim=0))
     if net.scale_emb is not None:
         feats = net.scale_emb(feats, torch.cat(sids))
+    if getattr(net, 'evidence', None) is not None:
+        net.set_context(store['context'])
     emb = torch.zeros(B, net.M_bag, net.D, device=feats.device, dtype=feats.dtype)
     return emb.index_put((torch.cat(bidx), torch.cat(sidx)), feats)
 
@@ -33,6 +35,8 @@ def _new_store(n_scales):
 def _fill_store(net, store, img, coords, b):
     """Extract the retained patches and file them by scale. No gradient:
     these are data, the graph starts at the encoder."""
+    if getattr(net, 'evidence', None) is not None:      # one entry per image, in order
+        store.setdefault('context', []).append(net.image_context(img, coords))
     for sid in range(len(net.spec.sizes)):
         mask = coords[:, 0] == sid
         if not bool(mask.any()):

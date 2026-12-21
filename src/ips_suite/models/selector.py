@@ -91,6 +91,21 @@ class SelectorNet(nn.Module):
 
         self.head = nn.Linear(conf.D, conf.n_class)
 
+        # evidence head beside the average (design of 2026-12-21), 0 = none
+        self.n_evidence = int(conf.get('evidence', 0))
+        self.glance = bool(conf.get('glance', False))
+        self.evidence = None
+        self._context = None
+        if self.n_evidence:
+            if len(self.scales) != 1:
+                raise ValueError("evidence head: one patch size")
+            if self.glance and conf.model != 'indexer':
+                raise ValueError("glance: only the indexer model has whole-image maps")
+            from ips_suite.models.evidence import EvidenceHead
+            self.evidence = EvidenceHead(conf.D, self.n_evidence, conf.n_class, self.glance)
+        elif self.glance:
+            raise ValueError("glance needs evidence > 0")
+
         # Own generator for the shuffle of candidates: reseeded before each
         # evaluation pass, so that an evaluation is reproducible.
         self._gen = torch.Generator()
@@ -249,7 +264,41 @@ class SelectorNet(nn.Module):
     def classify(self, emb):
         """emb (B,M_bag,D) -> logits (B,n_class)."""
         image_emb = self.transf(emb)          # (B, n_token, D)
-        return self.head(image_emb[:, 0])
+        logits = self.head(image_emb[:, 0])
+        if self.evidence is not None:
+            for z in self.evidence.parts(emb, *self._get_context(emb)).values():
+                logits = logits + z
+        return logits
+
+    # ------------------------------------------------- evidence head inputs
+    def image_context(self, img, coords):
+        """What the evidence head needs beside the patch features, for one
+        image: the quadrant of each slot (-1 = empty) and the glance."""
+        from ips_suite.models.evidence import quadrant
+        quad = torch.full((self.M_bag,), -1, dtype=torch.long, device=self.device)
+        rc = coords[:, 1:].to(self.device) + self.spec.sizes[0] // 2
+        quad[:rc.shape[0]] = quadrant(rc[:, 0], rc[:, 1], self.spec.img_size)
+        return quad, None
+
+    def set_context(self, contexts):
+        """Contexts of the images of the batch `classify` receives next."""
+        quad = torch.stack([q for q, _ in contexts])
+        glance = torch.stack([g for _, g in contexts]) if self.glance else None
+        self._context = (quad, glance)
+
+    def _get_context(self, emb):
+        if self._context is None or self._context[0].shape != emb.shape[:2]:
+            raise RuntimeError("evidence head: no context for this batch")
+        return self._context
+
+    @torch.no_grad()
+    def evidence_report(self, emb):
+        """Exact decomposition of the logits of the batch, numpy: 'average'
+        (B, C) and, per source, (B, C, 3, K). Their sum is `classify`."""
+        ctx = self._get_context(emb)
+        out = {'average': self.head(self.transf(emb)[:, 0])}
+        out.update(self.evidence.contributions(emb, *ctx))
+        return {k: v.float().cpu().numpy() for k, v in out.items()}
 
     # ----------------------------------------------------------- costs
     @property
