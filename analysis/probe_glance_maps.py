@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Did the glance fail because its maps are wrong, or because counting does not help?
 
-    python analysis/probe_glance_maps.py --artifacts DIR --out DIR [--run NAME]
+    python analysis/probe_glance_maps.py --artifacts DIR --out DIR [--runs a,b]
 
 Annotated DDR images, one position every 32 px (66 px patch centred there):
   glance   evidence the indexer predicts from the whole image (the student)
@@ -9,9 +9,11 @@ Annotated DDR images, one position every 32 px (66 px patch centred there):
   score    the indexer's selection score, for comparison
 1. place    AUC per image: positions whose patch touches a lesion against the
             others; mean over the images
+            and the same among the patches the model selected (judge only)
 2. copy     R2 of the glance against the judge, on log(1 + evidence)
 3. amount   Spearman over the images between the mean evidence of the image and
             its lesion area
+A model without glance has the judge and the score only.
 Reading: judge good, glance bad = the maps failed. Both good = the maps are
 right and the count does not help the grade. Judge bad = the evidence itself is
 not about lesions. The test split only measures.
@@ -48,10 +50,15 @@ def r2(pred, target):
 
 @torch.no_grad()
 def evidence_at(net, img, step=STEP, batch=512):
-    """Positions (n, 2) top-left, glance (n, K), judge (n, K), score (n,)."""
+    """Positions (n, 2) top-left, glance (n, K) or None, judge (n, K), score (n,)."""
     net.indexer.eval()
-    s, e = net.indexer.score_and_evidence(img[None].to(device))
-    s, e = s[0], e[0]
+    x, e = img[None].to(device), None
+    if net.glance:
+        s, e = net.indexer.score_and_evidence(x)
+        e = e[0]
+    else:
+        s = net.indexer(x)
+    s = s[0]
     H, W = img.shape[1:]
     ok = net.inside(*s.shape, H, W, s.device)
     keep = torch.zeros_like(ok)
@@ -61,8 +68,16 @@ def evidence_at(net, img, step=STEP, batch=512):
     judge = torch.cat([net.evidence.values(net.embed_coords(img, net._with_sid(part)))
                        for part in rc.split(batch)])
     y, x = cells[:, 0], cells[:, 1]
-    return (rc.cpu().numpy(), e[:, y, x].t().float().cpu().numpy(),
+    return (rc.cpu().numpy(), None if e is None else e[:, y, x].t().float().cpu().numpy(),
             judge.float().cpu().numpy(), s[y, x].float().cpu().numpy())
+
+
+@torch.no_grad()
+def selected_evidence(net, img):
+    """Top-left corners of the selected patches and their judge evidence."""
+    keep = net.ips(img)[:net.M]
+    return (keep[:, 1:].cpu().numpy(),
+            net.evidence.values(net.embed_coords(img, keep)).float().cpu().numpy())
 
 
 def boot(v, n=2000, seed=0):
@@ -81,28 +96,38 @@ def boot_rho(a, b, n=2000, seed=0):
 
 def study(net, images):
     """images: iterable of (img, {type: mask}, grade)."""
-    A, G, J, rows = {}, [], [], []
+    A, G, J, rows, chosen = {}, [], [], [], []
     for img, masks, grade in images:
         rc, g, j, s = evidence_at(net, img)
-        lg, lj = np.log1p(g), np.log1p(j)
-        G.append(lg)
+        lj = np.log1p(j)
         J.append(lj)
+        maps = {'judge': lj.sum(1), 'score': s}
+        if g is not None:
+            G.append(np.log1p(g))
+            maps['glance'] = G[-1].sum(1)
         for t, m in masks.items():
             hit = _box_sum(_integral(m), rc[:, 0], rc[:, 1], net.p) > 0
-            for k, v in (('glance', lg.sum(1)), ('judge', lj.sum(1)), ('score', s)):
+            for k, v in maps.items():
                 A.setdefault(t, {}).setdefault(k, []).append(auc(v, hit))
         rows.append(dict(grade=int(grade), area=float(masks['any'].mean()),
-                         glance=float(g.sum(1).mean()), judge=float(j.sum(1).mean())))
-    G, J = np.concatenate(G), np.concatenate(J)
+                         judge=float(j.sum(1).mean()), **({} if g is None else {'glance': float(g.sum(1).mean())})))
+        rs, js = selected_evidence(net, img)
+        chosen.append(auc(np.log1p(js).sum(1), _box_sum(_integral(masks['any']), rs[:, 0], rs[:, 1], net.p) > 0))
+    src = [k for k in ('glance', 'judge') if k in rows[0]]
+    J = np.concatenate(J)
     col = {k: np.array([r[k] for r in rows]) for k in rows[0]}
-    out = {'n_images': len(rows), 'positions_per_image': len(G) // len(rows),
+    out = {'n_images': len(rows), 'positions_per_image': len(J) // len(rows),
            'place_auc': {t: {k: boot(v) for k, v in d.items()} for t, d in A.items()},
-           'judge_minus_glance_auc_any': boot(np.subtract(A['any']['judge'], A['any']['glance'])),
-           'copy_r2_total': float(r2(G.sum(1, keepdims=True), J.sum(1, keepdims=True))[0]),
-           'copy_r2_per_type': r2(G, J).round(4).tolist(),
-           'mean_evidence_per_type': {'glance': G.mean(0).round(4).tolist(), 'judge': J.mean(0).round(4).tolist()},
-           'amount_vs_area': {k: boot_rho(col[k], col['area']) for k in ('glance', 'judge')},
-           'amount_vs_grade': {k: boot_rho(col[k], col['grade']) for k in ('glance', 'judge', 'area')}}
+           'judge_auc_among_selected': boot(chosen),
+           'judge_mean_per_type': J.mean(0).round(4).tolist(),
+           'amount_vs_area': {k: boot_rho(col[k], col['area']) for k in src},
+           'amount_vs_grade': {k: boot_rho(col[k], col['grade']) for k in src + ['area']}}
+    if G:
+        G = np.concatenate(G)
+        out.update(judge_minus_glance_auc_any=boot(np.subtract(A['any']['judge'], A['any']['glance'])),
+                   copy_r2_total=float(r2(G.sum(1, keepdims=True), J.sum(1, keepdims=True))[0]),
+                   copy_r2_per_type=r2(G, J).round(4).tolist(),
+                   glance_mean_per_type=G.mean(0).round(4).tolist())
     return out, rows
 
 
@@ -110,13 +135,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--artifacts', required=True)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--run', default='ddr_idx66_c16_glance')
+    ap.add_argument('--runs', default='ddr_idx66_c16_glance')
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--split', default='test')
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    conf, net = load_trained(a.run, a.seed, a.artifacts)
+    loaded = [load_trained(r, a.seed, a.artifacts) for r in a.runs.split(',')]
+    conf = loaded[0][0]
+    assert all(c.img_size == conf.img_size for c, _ in loaded)
     ds = dataset(conf, a.split)
     les = _ddr_lesion_index(conf)
 
@@ -127,8 +154,9 @@ def main():
             m = _lesion_masks(ds, conf, i, les)
             if m:
                 yield ds[i][0].to(device), m, ds.items[i][1]
-    res, rows = study(net, annotated())
-    res.update(run=a.run, seed=a.seed, split=a.split)
+    res, rows = {'seed': a.seed, 'split': a.split, 'models': {}}, {}
+    for c, net in loaded:
+        res['models'][c.name], rows[c.name] = study(net, annotated())
     (out / 'summary.json').write_text(json.dumps(res, indent=1))
     (out / 'images.json').write_text(json.dumps(rows))
     print(json.dumps(res, indent=1))

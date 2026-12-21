@@ -99,6 +99,10 @@ PAIRS = [
     # glance and judge (2026-12-21)
     ('ddr_idx66_c16_ev', 'ddr_idx66_c16', 'evidence head on against off'),
     ('ddr_idx66_c16_glance', 'ddr_idx66_c16_ev', 'whole-image glance on against off, same head'),
+    ('ddr_idx66_c16_evup', 'ddr_idx66_c16', 'raising evidence head on against off'),
+    ('ddr_idx66_c16_evup', 'ddr_idx66_c16_ev', 'evidence that only raises the grade against free sign'),
+    ('ddr_idx66_c16_glanceup', 'ddr_idx66_c16_evup', 'glance on against off, raising head'),
+    ('ddr_idx66_c16_glanceup', 'ddr_idx66_c16', 'raising head and glance on against off'),
     ('ddr_idx66_c16_448', 'ddr_idx66_c16', 'image at 448 px against 896 px'),
     ('ddr_idx66_c16_ev_448', 'ddr_idx66_c16_ev', 'image at 448 px against 896 px, evidence head'),
     ('ddr_idx66_c16_448', 'ddr_base448', 'indexer c16 against the full image, both at 448 px'),

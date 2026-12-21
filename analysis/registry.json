@@ -455,5 +455,50 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "glance-maps-up": {
+    "description": "is the evidence of the corrected head on lesions (and that of the first head without glance)",
+    "needs": [
+      "artifacts/ddr_idx66_c16_ev/checkpoints",
+      "artifacts/ddr_idx66_c16_evup/checkpoints",
+      "artifacts/ddr_idx66_c16_glanceup/checkpoints"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_glance_maps.py",
+      "--artifacts",
+      "{artifacts}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_idx66_c16_ev,ddr_idx66_c16_evup,ddr_idx66_c16_glanceup"
+    ],
+    "outputs": "{out}"
+  },
+  "hiding-glance-up": {
+    "description": "the same for the corrected evidence head and its glance",
+    "needs": [
+      "artifacts/ddr_idx66_c16_evup/checkpoints",
+      "results/ddr_idx66_c16_evup/experiments",
+      "artifacts/ddr_idx66_c16_glanceup/checkpoints",
+      "results/ddr_idx66_c16_glanceup/experiments"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_hiding.py",
+      "--artifacts",
+      "{artifacts}",
+      "--results",
+      "{results}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_idx66_c16_evup,ddr_idx66_c16_glanceup"
+    ],
+    "outputs": "{out}"
   }
 }

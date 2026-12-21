@@ -50,7 +50,7 @@ def test_a_true_map_and_a_false_map_are_told_apart(monkeypatch):
     rc = np.stack([x.ravel() for x in np.meshgrid(r, r, indexing='ij')], 1)
 
     class Net:
-        p = 66
+        p, glance = 66, True
     images = []
     for n in range(12):
         m = np.zeros((896, 896), bool)
@@ -62,9 +62,10 @@ def test_a_true_map_and_a_false_map_are_told_apart(monkeypatch):
         hit = (Q._box_sum(Q._integral(m), rc[:, 0], rc[:, 1], 66) > 0).astype(float)
         return rc, g.random((len(rc), 8)), hit[:, None] + .1 * g.random((len(rc), 8)), hit
     monkeypatch.setattr(Q, 'evidence_at', fake)
+    monkeypatch.setattr(Q, 'selected_evidence', lambda net, m: (rc[:200], fake(net, m)[2][:200]))
     out, rows = Q.study(Net(), images)
     p = out['place_auc']['any']
-    assert p['judge']['mean'] == 1 and abs(p['glance']['mean'] - .5) < .1
+    assert p['judge']['mean'] == 1 and out['judge_auc_among_selected']['mean'] == 1 and abs(p['glance']['mean'] - .5) < .1
     assert out['copy_r2_total'] < 0 and out['amount_vs_area']['judge']['rho'] > .95 and len(rows) == 12
 
 
@@ -83,3 +84,12 @@ def test_448_runs_differ_by_the_image_size_only(new, old):
     keep = net.ips(img)
     assert keep.shape == (10, 3) and np.isfinite(net.pop_log()['indexer_kl'])
     assert any(not torch.equal(u, v) for u, v in zip(before, net.indexer.parameters()))
+
+
+def test_a_model_without_glance_is_studied_too():
+    net = build_model(make_conf('ddr_idx66_c16_evup', 42), CPU).eval()
+    img = torch.randn(3, 896, 896)
+    rc, g, j, s = Q.evidence_at(net, img, step=10)
+    assert g is None and j.shape == (len(rc), 8)
+    rs, js = Q.selected_evidence(net, img)
+    assert np.array_equal(rs, net.ips(img)[:, 1:].numpy()) and js.shape == (10, 8)

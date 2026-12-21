@@ -102,7 +102,8 @@ class SelectorNet(nn.Module):
             if self.glance and conf.model != 'indexer':
                 raise ValueError("glance: only the indexer model has whole-image maps")
             from ips_suite.models.evidence import EvidenceHead
-            self.evidence = EvidenceHead(conf.D, self.n_evidence, conf.n_class, self.glance)
+            self.evidence = EvidenceHead(conf.D, self.n_evidence, conf.n_class, self.glance,
+                                         up=bool(conf.get('evidence_up', False)))
         elif self.glance:
             raise ValueError("glance needs evidence > 0")
 

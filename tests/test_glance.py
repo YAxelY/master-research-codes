@@ -215,14 +215,16 @@ def test_warm_up_uses_the_right_image():
     assert torch.allclose(got, net._glance[1])
 
 
-def test_training_and_evaluation_loop_end_to_end():
+@pytest.mark.parametrize('name', ['ddr_idx66_c16_glance', 'ddr_idx66_c16_glanceup'])
+def test_training_and_evaluation_loop_end_to_end(name):
     """run_epoch, with collection of the exact parts, on 4 tiny batches."""
     import numpy as np
     from types import SimpleNamespace
     from ips_suite.evaluation.metrics import IPSLoss
     from ips_suite.training.epoch import run_epoch
-    conf, net = model('ddr_idx66_c16_glance')
+    conf, net = model(name)
     conf.B = 2
+    before = net.evidence.out_glance.weight.detach().clone()
     data = [(torch.stack([image(i), image(i + 9)]), torch.tensor([0, 3]), torch.tensor([2 * i, 2 * i + 1]))
             for i in range(2)]
 
@@ -231,7 +233,7 @@ def test_training_and_evaluation_loop_end_to_end():
     opt = torch.optim.AdamW(net.parameters(), lr=0)
     net.train(); net.set_epoch(5)
     run_epoch(net, L(data), conf, DEV, opt, 20, IPSLoss(), False)
-    assert net.evidence.out_glance.weight.abs().sum() > 0      # it has learned something
+    assert not torch.equal(net.evidence.out_glance.weight, before)      # it has learned something
     out = run_epoch(net, L(data), conf, DEV, None, 0, IPSLoss(), False, collect=True)
     ev = out['evidence']
     z = ev['average'] + ev['judge'].sum((2, 3)) + ev['glance'].sum((2, 3))
