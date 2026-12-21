@@ -364,5 +364,57 @@
       "{out}"
     ],
     "outputs": "{out}"
+  },
+  "hiding": {
+    "description": "interpretability: top-10 regions on lesions and kappa lost when they are hidden (test)",
+    "needs": [
+      "artifacts/ddr_base896/checkpoints",
+      "results/ddr_base896/experiments",
+      "artifacts/ddr_ips66/checkpoints",
+      "results/ddr_ips66/experiments",
+      "artifacts/ddr_idx66_c16/checkpoints",
+      "results/ddr_idx66_c16/experiments",
+      "artifacts/ddr_idx66_c32/checkpoints",
+      "results/ddr_idx66_c32/experiments"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_hiding.py",
+      "--artifacts",
+      "{artifacts}",
+      "--results",
+      "{results}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_base896,ddr_ips66,ddr_idx66_c16,ddr_idx66_c32"
+    ],
+    "outputs": "{out}"
+  },
+  "hiding-glance": {
+    "description": "the same for the evidence head and the glance",
+    "needs": [
+      "artifacts/ddr_idx66_c16_ev/checkpoints",
+      "results/ddr_idx66_c16_ev/experiments",
+      "artifacts/ddr_idx66_c16_glance/checkpoints",
+      "results/ddr_idx66_c16_glance/experiments"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_hiding.py",
+      "--artifacts",
+      "{artifacts}",
+      "--results",
+      "{results}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_idx66_c16_ev,ddr_idx66_c16_glance"
+    ],
+    "outputs": "{out}"
   }
 }
