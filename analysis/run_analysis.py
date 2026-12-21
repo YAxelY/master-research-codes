@@ -32,6 +32,27 @@ def command_for(spec, paths):
     return [fill(part, paths) for part in spec['command']]
 
 
+def find_ddr(root='/kaggle/input', depth=6):
+    """Folder of DDR under root, wherever Kaggle mounted it (GPU and CPU
+    sessions have used different paths), or None after listing what is there."""
+    root = Path(root)
+    for d in range(depth):
+        for f in sorted(root.glob('*/' * d + 'DR_grading/train.txt')):
+            return f.parents[1]
+    print(f"DDR not found under {root}:", [str(p) for d in range(1, 5) for p in root.glob('/'.join('*' * d))][:40])
+    return None
+
+
+def locate_data(spec):
+    from ips_suite.config.experiments import DDR_DIR
+    if spec['datasets'] and not (Path(DDR_DIR) / 'DR_grading' / 'train.txt').exists():
+        found = find_ddr()
+        if found is None:
+            sys.exit("the analysis needs DDR")
+        print(f"DDR found at {found}")
+        os.environ['IPS_DDR_DIR'] = str(found)
+
+
 def run(name, hub_repo, tag, work):
     spec = load_registry()[name]
     from huggingface_hub import snapshot_download
@@ -43,6 +64,7 @@ def run(name, hub_repo, tag, work):
     paths = {'python': sys.executable, 'results': str(data / SUITE / 'results'),
              'artifacts': str(data / SUITE / 'artifacts'), 'out': str(work / 'analysis-out')}
     Path(paths['out']).mkdir(parents=True, exist_ok=True)
+    locate_data(spec)
     subprocess.run(command_for(spec, paths), check=True, cwd=str(HERE.parent))
     produced = Path(fill(spec['outputs'], paths))
     published = work / 'analysis' / tag
