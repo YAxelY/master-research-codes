@@ -42,5 +42,5 @@ case "$GROUP" in
 esac
 echo "group $GROUP, seed $SEED: ${#RUNS[@]} jobs"
 for r in "${RUNS[@]}"; do
-  IPS_SEEDS="$SEED" sbatch -J "v3_${r}_s${SEED}" run-ips-suite-v3.sh "$r"
+  IPS_SEEDS="$SEED" bash run-ips-suite-v3.sh "$r"
 done
