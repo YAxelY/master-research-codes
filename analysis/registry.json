@@ -416,5 +416,27 @@
       "ddr_idx66_c16_ev,ddr_idx66_c16_glance"
     ],
     "outputs": "{out}"
+  },
+  "lesions-only": {
+    "description": "do the lesion masks alone give the grade? small classifier on DDR masks against trained models, same images",
+    "needs": [
+      "results/ddr_base448/predictions",
+      "results/ddr_base896/predictions",
+      "results/ddr_ips66/predictions",
+      "results/ddr_idx66_c16/predictions"
+    ],
+    "gpu": false,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_lesions_only.py",
+      "--results",
+      "{results}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_base448,ddr_base896,ddr_ips66,ddr_idx66_c16"
+    ],
+    "outputs": "{out}"
   }
 }
