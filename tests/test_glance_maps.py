@@ -78,9 +78,11 @@ def test_448_runs_differ_by_the_image_size_only(new, old):
     net = build_model(make_conf(new, 42), CPU).eval()
     img = torch.randn(3, 448, 448)
     keep = net.ips(img)
-    assert keep.shape == (10, 3) and keep[:, 1:].min() >= 0 and keep[:, 1:].max() + 66 <= 448
-    if not hasattr(net, 'indexer'):                    # IPS: selection only
+    assert keep.shape == (10, 3) and keep[:, 1:].min() >= 0
+    if not hasattr(net, 'indexer'):                    # IPS: padded grid of 7 x 7 tiles, as at 896 px
+        assert keep[:, 1:].max() + 66 <= 7 * 66 and (keep[:, 1:] % 66 == 0).all()
         return
+    assert keep[:, 1:].max() + 66 <= 448                # indexer: free positions inside the image
     net.train()
     net.set_epoch(5)                                   # after the random warm-up
     before = [q.detach().clone() for q in net.indexer.parameters()]
