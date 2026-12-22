@@ -110,13 +110,13 @@ class SelectorNet(nn.Module):
         # severity head (design of 2026-12-22): the grade is the sum of the
         # kept patches' evidence, gated by their attention logits; no other path
         self.severity = None
-        if conf.get('head', 'linear') == 'severity':
+        if conf.get('head', 'linear') in ('severity', 'steps'):
             if self.n_evidence or self.patch_features:
                 raise ValueError("severity head: alone, without evidence head or descriptors")
             if self.aggregator == 'self':
                 raise ValueError("severity head: needs attention logits per patch (not 'self')")
-            from ips_suite.models.severity import SeverityHead
-            self.severity = SeverityHead(conf.D, conf.n_class)
+            from ips_suite.models.severity import SeverityHead, StepHead
+            self.severity = (StepHead if conf.head == 'steps' else SeverityHead)(conf.D, conf.n_class)
             self.last_parts = None
         elif conf.get('head', 'linear') != 'linear':
             raise ValueError(f"head: {conf.head}")

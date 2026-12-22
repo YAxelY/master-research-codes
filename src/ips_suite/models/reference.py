@@ -31,9 +31,9 @@ class BaselineNet(nn.Module):
         # severity head (design of 2026-12-22): regions = cells of layer4
         self.severity = None
         head = conf.get('head', 'linear')
-        if head == 'severity':
-            from ips_suite.models.severity import SeverityHead
-            self.severity = SeverityHead(512, conf.n_class)
+        if head in ('severity', 'steps'):
+            from ips_suite.models.severity import SeverityHead, StepHead
+            self.severity = (StepHead if head == 'steps' else SeverityHead)(512, conf.n_class)
             net.fc = nn.Identity()                       # not used, no parameters
             self.last_parts = None
         elif head != 'linear':

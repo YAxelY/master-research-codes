@@ -521,5 +521,25 @@
       "ddr_ips66_sev,ddr_idx66_c16_448_sev,ddr_base448_sev"
     ],
     "outputs": "{out}"
+  },
+  "step-maps": {
+    "description": "step head: is its evidence on lesions (indexer and full image at 448 px)",
+    "needs": [
+      "artifacts/ddr_idx66_c16_448_steps/checkpoints",
+      "artifacts/ddr_base448_steps/checkpoints"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_severity_maps.py",
+      "--artifacts",
+      "{artifacts}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_idx66_c16_448_steps,ddr_base448_steps"
+    ],
+    "outputs": "{out}"
   }
 }

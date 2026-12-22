@@ -273,6 +273,12 @@ reg('ddr_idx66_c16_ev_448', DDR_448, 'indexer', 'size448', 'indexer c16, evidenc
 reg('ddr_ips66_448', DDR_448, 'selector', 'size448', 'IPS 66, image at 448 px', scales=[66])
 reg('ddr_idx66_c16_448_sev', DDR_448, 'indexer', 'severity', 'indexer c16, 448 px, severity head',
     scales=[66], positions='free', head='severity', **C16)
+# Step head (2026-12-22, own-work/designs/2026-12-22_step-head): one question
+# per grade step, four evidence types per region; differs by the head only.
+reg('ddr_idx66_c16_448_steps', DDR_448, 'indexer', 'steps', 'indexer c16, 448 px, step head',
+    scales=[66], positions='free', head='steps', **C16)
+reg('ddr_base448_steps', DDR_BASE, 'baseline', 'steps', 'full image 448 px, step head',
+    baseline_size=448, head='steps')
 
 
 # ------------------------------------------------------------------ ablations
