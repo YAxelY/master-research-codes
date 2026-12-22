@@ -35,7 +35,8 @@ def patch_parts(net, img, rc, batch=512):
     for part in rc.split(batch):
         emb = net.embed_coords(img, net._with_sid(part) if hasattr(net, '_with_sid') else
                                torch.cat([torch.zeros_like(part[:, :1]), part], 1))[None]
-        out.append(net.severity.parts(emb, net.transf.get_logits(emb))[0])
+        m = net.summary_scale_at(img, part)[None] if getattr(net, 'summary', None) else None
+        out.append(net.severity.parts(emb, net.transf.get_logits(emb), scale=m)[0])
     return torch.cat(out).float().cpu().numpy()
 
 

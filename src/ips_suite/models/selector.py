@@ -280,7 +280,8 @@ class SelectorNet(nn.Module):
         """emb (B,M_bag,D) -> logits (B,n_class)."""
         if self.severity is not None:
             mask = (emb.abs().sum(-1) > 0).to(emb.dtype)                  # empty slots
-            logits, parts = self.severity(emb, self.transf.get_logits(emb), mask)
+            logits, parts = self.severity(emb, self.transf.get_logits(emb), mask,
+                                          scale=self.take_summary(emb))
             self.last_parts = parts.detach()
             return logits
         image_emb = self.transf(emb)          # (B, n_token, D)
@@ -289,6 +290,16 @@ class SelectorNet(nn.Module):
             for z in self.evidence.parts(emb, *self._get_context(emb)).values():
                 logits = logits + z
         return logits
+
+    def take_summary(self, emb):
+        """Scale m_i of the indexer summary for this batch (B, M_bag), used once;
+        None for models without it."""
+        if not getattr(self, 'summary', None):
+            return None
+        m, self._summary_scale = getattr(self, '_summary_scale', None), None
+        if m is None or m.shape != emb.shape[:2]:
+            raise RuntimeError("indexer summary: no scale for this batch")
+        return m.to(emb.dtype)
 
     # ------------------------------------------------- evidence head inputs
     def image_context(self, img, coords):

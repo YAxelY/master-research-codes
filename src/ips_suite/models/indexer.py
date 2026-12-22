@@ -31,6 +31,15 @@ gives to the 66 px patch centred there. Teacher: the same M + n_explore patches
 the distillation already encodes, so no extra encoder pass. The classifier reads
 the maps' amount, strength and spread over the whole image, detached.
 
+Indexer summary (`summary`, design of 2026-12-22, own-work/designs/2026-12-22_indexer-summary):
+the 64 features per cell the indexer computes before its score are given to
+the severity head as a factor m_i >= 0 of each patch's evidence:
+'local' the features of the cell under the patch centre (each cell sees 111 px),
+'global' the mean and max of the features over the whole image. The grade's
+gradient reaches the indexer through this path (the main optimiser updates it
+beside the distillation). The factor starts at 1, so the model starts as the
+severity head alone.
+
 Not in this version (see the design document): reading the image in tiles,
 the indexer gradient on windows only, augmentation of patches only.
 """
@@ -43,6 +52,7 @@ import torch.nn.functional as F
 
 from ips_suite.models.selector import SelectorNet
 
+SUMMARY_BIAS0 = math.log(math.e - 1)      # softplus(b) = 1: the summary starts neutral
 STRIDE = 8                      # default output stride of the indexer, px (one cell)
 
 # Layouts of the indexer: (cell px, receptive field px) -> layers (stride,
@@ -111,6 +121,17 @@ class IndexerNet(SelectorNet):
                                context=int(conf.get('idx_context', 111)),
                                n_evidence=self.n_evidence if self.glance else 0)
         self._glance = None                                  # (image, statistics), used once
+        self.summary = conf.get('summary')
+        self._summary_scale, self._summary_cache = None, None
+        if self.summary is not None:
+            if self.summary not in ('local', 'global'):
+                raise ValueError(f"summary: {self.summary}")
+            if self.severity is None:
+                raise ValueError("summary: needs the severity or step head")
+            C = self.indexer.body[-1].in_channels
+            self.summary_gain = nn.Linear(C if self.summary == 'local' else 2 * C, 1)
+            nn.init.zeros_(self.summary_gain.weight)
+            nn.init.constant_(self.summary_gain.bias, SUMMARY_BIAS0)     # softplus = 1
         self.stride = self.indexer.cell
         self.positions = conf.get('positions', 'free')               # 'free' | 'grid'
         if self.positions not in ('free', 'grid'):
@@ -191,10 +212,56 @@ class IndexerNet(SelectorNet):
             s, e = self.indexer.score_and_evidence(x)
             s = s[0]
             self._glance = (img, self.glance_statistics(e[0]))
+        elif self.summary:                  # keep the features: inference reuses them
+            f = self.indexer.body[:-1](x)
+            s = self.indexer.body[-1](f)[0, 0]
+            self._summary_cache = (img, f[0])
         else:
             s = self.indexer(x)[0]
         self.indexer.train(was)
         return s
+
+    # ------------------------------------------------------------ summary
+    def summary_features(self, imgs):
+        """Indexer features (B, C, h, w) before the score; BatchNorm with its
+        running statistics, as in the selection pass. With gradient if enabled."""
+        was = self.indexer.training
+        self.indexer.eval()
+        try:
+            return self.indexer.body[:-1](imgs)
+        finally:
+            self.indexer.train(was)
+
+    def summary_scale_from(self, f, rc):
+        """Features of one image (C, h, w), top-left corners (n, 2) -> m (n,) >= 0."""
+        if self.summary == 'global':
+            g = torch.cat([f.mean((1, 2)), f.amax((1, 2))])
+            return F.softplus(self.summary_gain(g.float()))[0].expand(rc.shape[0])
+        cells = self.cells_of(rc.to(f.device), f.shape[1:])
+        return F.softplus(self.summary_gain(f[:, cells[:, 0], cells[:, 1]].t().float()))[:, 0]
+
+    def set_summary(self, entries):
+        """entries: (image, top-left corners) per image of the batch, in order."""
+        feats = None
+        if not (torch.is_grad_enabled() and self.training):
+            g = self._summary_cache
+            if (len(entries) == 1 and g is not None and g[0].data_ptr() == entries[0][0].data_ptr()
+                    and g[0].shape == entries[0][0].shape):
+                feats = [g[1]]                       # the selection pass already read it
+        self._summary_cache = None
+        if feats is None:
+            f = self.summary_features(torch.stack([img for img, _ in entries]).to(self.device))
+            feats = list(f)
+        m = torch.zeros(len(entries), self.M_bag, device=self.device)
+        for b, ((_, rc), f) in enumerate(zip(entries, feats)):
+            m[b, :rc.shape[0]] = self.summary_scale_from(f, rc)
+        self._summary_scale = m
+
+    @torch.no_grad()
+    def summary_scale_at(self, img, rc):
+        """m (n,) of patches at top-left corners rc of one image (probes)."""
+        f = self.summary_features(img.unsqueeze(0).to(self.device))[0]
+        return self.summary_scale_from(f, torch.as_tensor(rc, device=self.device))
 
     def inside(self, h, w, H, W, device):
         """Cells whose patch, centred on the cell centre, lies in the image."""

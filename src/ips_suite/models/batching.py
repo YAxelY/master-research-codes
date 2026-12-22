@@ -23,6 +23,8 @@ def _embed_from_store(net, store, B):
         feats = net.scale_emb(feats, torch.cat(sids))
     if getattr(net, 'evidence', None) is not None:
         net.set_context(store['context'])
+    if getattr(net, 'summary', None):          # with gradient when training: the grade trains the indexer
+        net.set_summary(store['summary'])
     emb = torch.zeros(B, net.M_bag, net.D, device=feats.device, dtype=feats.dtype)
     return emb.index_put((torch.cat(bidx), torch.cat(sidx)), feats)
 
@@ -37,6 +39,8 @@ def _fill_store(net, store, img, coords, b):
     these are data, the graph starts at the encoder."""
     if getattr(net, 'evidence', None) is not None:      # one entry per image, in order
         store.setdefault('context', []).append(net.image_context(img, coords))
+    if getattr(net, 'summary', None):                    # one entry per image, in order
+        store.setdefault('summary', []).append((img, coords[:, 1:].clone()))
     for sid in range(len(net.spec.sizes)):
         mask = coords[:, 0] == sid
         if not bool(mask.any()):

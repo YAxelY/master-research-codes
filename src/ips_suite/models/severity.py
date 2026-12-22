@@ -48,11 +48,14 @@ class SeverityHead(nn.Module):
         """(..., D) -> (...) >= 0."""
         return F.softplus(self.value(h)[..., 0])
 
-    def parts(self, h, gate_logits=None, mask=None):
-        """Share g_i e_i of every region, (B, L) >= 0."""
+    def parts(self, h, gate_logits=None, mask=None, scale=None):
+        """Share g_i m_i e_i of every region, (B, L) >= 0. `scale` m_i >= 0: the
+        indexer summary (design 2026-12-22_indexer-summary), 1 without it."""
         p = self.evidence(h)
         if gate_logits is not None:
             p = p * torch.sigmoid(gate_logits)
+        if scale is not None:
+            p = p * scale
         if mask is not None:
             p = p * mask
         return p
@@ -65,8 +68,8 @@ class SeverityHead(nn.Module):
         lower = torch.cat([cum, torch.zeros_like(one)], 1)
         return torch.log((upper - lower).clamp_min(P_MIN))
 
-    def forward(self, h, gate_logits=None, mask=None):
-        parts = self.parts(h, gate_logits, mask)
+    def forward(self, h, gate_logits=None, mask=None, scale=None):
+        parts = self.parts(h, gate_logits, mask, scale)
         return self.log_probs(parts.sum(1)), parts
 
 
@@ -139,18 +142,20 @@ class StepHead(nn.Module):
         """(..., D) -> (..., K) >= 0."""
         return F.softplus(self.value(h))
 
-    def step_parts(self, h, gate_logits=None, mask=None):
+    def step_parts(self, h, gate_logits=None, mask=None, scale=None):
         """r_ic, the share of every region in every step, (B, L, C-1) >= 0."""
         p = self.evidence(h).float()
         if gate_logits is not None:
             p = p * torch.sigmoid(gate_logits.float())[..., None]
+        if scale is not None:
+            p = p * scale.float()[..., None]
         if mask is not None:
             p = p * mask.float()[..., None]
         return p @ self.weights().t()
 
-    def parts(self, h, gate_logits=None, mask=None):
+    def parts(self, h, gate_logits=None, mask=None, scale=None):
         """Share of every region in the sum of the step scores, (B, L) >= 0."""
-        return self.step_parts(h, gate_logits, mask).sum(-1)
+        return self.step_parts(h, gate_logits, mask, scale).sum(-1)
 
     def log_probs(self, z):
         """Step scores (B, C-1) -> log P(grade = c), (B, C)."""
@@ -168,10 +173,10 @@ class StepHead(nn.Module):
         self.u.copy_(torch.where(w > 20, w, torch.log(torch.expm1(w.clamp_min(1e-6)))))
         self.w_ready.fill_(True)
 
-    def forward(self, h, gate_logits=None, mask=None):
-        r = self.step_parts(h, gate_logits, mask)
+    def forward(self, h, gate_logits=None, mask=None, scale=None):
+        r = self.step_parts(h, gate_logits, mask, scale)
         if self.training and not bool(self.w_ready):
             self._scale_weights(r.sum(1))
-            r = self.step_parts(h, gate_logits, mask)
+            r = self.step_parts(h, gate_logits, mask, scale)
         self.last_step_parts = r.detach()
         return self.log_probs(r.sum(1)), r.sum(-1)

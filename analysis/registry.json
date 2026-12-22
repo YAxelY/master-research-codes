@@ -541,5 +541,25 @@
       "ddr_idx66_c16_448_steps,ddr_base448_steps"
     ],
     "outputs": "{out}"
+  },
+  "summary-maps": {
+    "description": "indexer summary: is the evidence on lesions (local and global)",
+    "needs": [
+      "artifacts/ddr_idx66_c16_448_sev_local/checkpoints",
+      "artifacts/ddr_idx66_c16_448_sev_global/checkpoints"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_severity_maps.py",
+      "--artifacts",
+      "{artifacts}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_idx66_c16_448_sev_local,ddr_idx66_c16_448_sev_global"
+    ],
+    "outputs": "{out}"
   }
 }

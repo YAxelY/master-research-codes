@@ -279,6 +279,13 @@ reg('ddr_idx66_c16_448_steps', DDR_448, 'indexer', 'steps', 'indexer c16, 448 px
     scales=[66], positions='free', head='steps', **C16)
 reg('ddr_base448_steps', DDR_BASE, 'baseline', 'steps', 'full image 448 px, step head',
     baseline_size=448, head='steps')
+# Indexer summary (2026-12-22, own-work/designs/2026-12-22_indexer-summary): the
+# indexer's features scale each patch's evidence; differs from
+# ddr_idx66_c16_448_sev by `summary` only.
+reg('ddr_idx66_c16_448_sev_local', DDR_448, 'indexer', 'summary', 'indexer c16, 448 px, severity head, local indexer features',
+    scales=[66], positions='free', head='severity', summary='local', **C16)
+reg('ddr_idx66_c16_448_sev_global', DDR_448, 'indexer', 'summary', 'indexer c16, 448 px, severity head, global indexer summary',
+    scales=[66], positions='free', head='severity', summary='global', **C16)
 
 
 # ------------------------------------------------------------------ ablations
