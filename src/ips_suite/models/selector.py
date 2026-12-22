@@ -107,6 +107,20 @@ class SelectorNet(nn.Module):
         elif self.glance:
             raise ValueError("glance needs evidence > 0")
 
+        # severity head (design of 2026-12-22): the grade is the sum of the
+        # kept patches' evidence, gated by their attention logits; no other path
+        self.severity = None
+        if conf.get('head', 'linear') == 'severity':
+            if self.n_evidence or self.patch_features:
+                raise ValueError("severity head: alone, without evidence head or descriptors")
+            if self.aggregator == 'self':
+                raise ValueError("severity head: needs attention logits per patch (not 'self')")
+            from ips_suite.models.severity import SeverityHead
+            self.severity = SeverityHead(conf.D, conf.n_class)
+            self.last_parts = None
+        elif conf.get('head', 'linear') != 'linear':
+            raise ValueError(f"head: {conf.head}")
+
         # Own generator for the shuffle of candidates: reseeded before each
         # evaluation pass, so that an evaluation is reproducible.
         self._gen = torch.Generator()
@@ -264,6 +278,11 @@ class SelectorNet(nn.Module):
     # ------------------------------------------------------ exploitation
     def classify(self, emb):
         """emb (B,M_bag,D) -> logits (B,n_class)."""
+        if self.severity is not None:
+            mask = (emb.abs().sum(-1) > 0).to(emb.dtype)                  # empty slots
+            logits, parts = self.severity(emb, self.transf.get_logits(emb), mask)
+            self.last_parts = parts.detach()
+            return logits
         image_emb = self.transf(emb)          # (B, n_token, D)
         logits = self.head(image_emb[:, 0])
         if self.evidence is not None:
@@ -291,6 +310,12 @@ class SelectorNet(nn.Module):
         if self._context is None or self._context[0].shape != emb.shape[:2]:
             raise RuntimeError("evidence head: no context for this batch")
         return self._context
+
+    def optim_groups(self, conf):
+        if self.severity is None:
+            return list(self.parameters())
+        from ips_suite.models.severity import optim_groups
+        return optim_groups(self, self.severity, conf)
 
     @torch.no_grad()
     def evidence_report(self, emb):

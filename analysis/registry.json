@@ -500,5 +500,26 @@
       "ddr_idx66_c16_evup,ddr_idx66_c16_glanceup"
     ],
     "outputs": "{out}"
+  },
+  "severity-maps": {
+    "description": "severity head: is its evidence on lesions (three models)",
+    "needs": [
+      "artifacts/ddr_ips66_sev/checkpoints",
+      "artifacts/ddr_idx66_c16_448_sev/checkpoints",
+      "artifacts/ddr_base448_sev/checkpoints"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/probe_severity_maps.py",
+      "--artifacts",
+      "{artifacts}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_ips66_sev,ddr_idx66_c16_448_sev,ddr_base448_sev"
+    ],
+    "outputs": "{out}"
   }
 }

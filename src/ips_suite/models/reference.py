@@ -28,13 +28,36 @@ class BaselineNet(nn.Module):
             net.conv1 = new
         net.fc = nn.Linear(512, conf.n_class)
         self.net = net
+        # severity head (design of 2026-12-22): regions = cells of layer4
+        self.severity = None
+        head = conf.get('head', 'linear')
+        if head == 'severity':
+            from ips_suite.models.severity import SeverityHead
+            self.severity = SeverityHead(512, conf.n_class)
+            net.fc = nn.Identity()                       # not used, no parameters
+            self.last_parts = None
+        elif head != 'linear':
+            raise ValueError(f"head: {head}")
 
     def forward(self, imgs):
         if imgs.shape[-1] != self.input_size:
             imgs = F.interpolate(imgs, size=(self.input_size, self.input_size),
                                  mode='bilinear', align_corners=False,
                                  antialias=True)
-        return self.net(imgs)
+        if self.severity is None:
+            return self.net(imgs)
+        n = self.net
+        x = n.maxpool(n.relu(n.bn1(n.conv1(imgs))))
+        f = n.layer4(n.layer3(n.layer2(n.layer1(x))))               # (B, 512, h, w)
+        logits, parts = self.severity(f.flatten(2).transpose(1, 2))
+        self.last_parts = parts.detach().view(f.shape[0], *f.shape[2:])
+        return logits
+
+    def optim_groups(self, conf):
+        if self.severity is None:
+            return list(self.parameters())
+        from ips_suite.models.severity import optim_groups
+        return optim_groups(self, self.severity, conf)
 
 
 # ============================================================

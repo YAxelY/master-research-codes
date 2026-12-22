@@ -25,6 +25,8 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
     y_true, y_pred, y_prob, ids, coords_out = [], [], [], [], []
     attn_out, zones_out, maps_out, support_out = [], [], [], []
     evidence_out = {}
+    severity_out = []                     # exact share of every region (severity head)
+    has_sev = getattr(net, 'severity', None) is not None
     n_step_epoch = max(1, len(loader))
     it = epoch * n_step_epoch
     lazy = (not is_baseline) and net.loading == 'lazy'
@@ -70,6 +72,8 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
                 y_pred += prob.argmax(-1).tolist()
                 y_prob += prob.cpu().numpy().tolist()
                 ids += idx.tolist()
+                if collect and has_sev:
+                    severity_out.extend(net.last_parts.float().flatten(1).cpu().numpy())
                 if collect and has_step and hasattr(net, 'record_row'):     # CountNet
                     for rec in net.last:
                         r = net.record_row(rec)
@@ -99,7 +103,7 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
         return dict(loss=tot_loss / max(n_seen, 1), y_true=y_true, y_pred=y_pred,
                     y_prob=y_prob, ids=ids, coords=stack(coords_out),
                     attn=stack(attn_out), zones=None, maps=stack(maps_out),
-                    support=support_out or None, prof=prof)
+                    support=support_out or None, prof=prof, severity=stack(severity_out))
 
     store = _new_store(len(net.spec.sizes))
     labels_buf, n_prep = [], 0
@@ -123,6 +127,8 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
                 optimizer.step()
             if collect:     # weight of each retained patch in the final decision
                 attn_out.extend(net.transf.get_scores(emb).float().cpu().numpy())
+                if has_sev:
+                    severity_out.extend(net.last_parts.float().cpu().numpy())
                 if getattr(net, 'evidence', None) is not None:   # exact parts of the logits
                     for key, v in net.evidence_report(emb).items():
                         evidence_out.setdefault(key, []).extend(v)
@@ -174,4 +180,5 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
     return dict(loss=tot_loss / max(n_seen, 1), y_true=y_true, y_pred=y_pred,
                 y_prob=y_prob, ids=ids, coords=stack(coords_out),
                 attn=stack(attn_out), zones=stack(zones_out), maps=None, prof=prof,
-                evidence={k: np.stack(v) for k, v in evidence_out.items()} or None)
+                evidence={k: np.stack(v) for k, v in evidence_out.items()} or None,
+                severity=stack(severity_out))

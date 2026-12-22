@@ -257,6 +257,12 @@ reg('ddr_idx66_c16_evup', DDR_BASE, 'indexer', 'glance2', 'indexer c16, evidence
     scales=[66], positions='free', evidence=8, evidence_up=True, **C16)
 reg('ddr_idx66_c16_glanceup', DDR_BASE, 'indexer', 'glance2', 'the same with the glance',
     scales=[66], positions='free', evidence=8, evidence_up=True, glance=True, **C16)
+# Severity head (2026-12-22, own-work/designs/2026-12-22_severity-head): the
+# grade is the sum of non-negative region evidence; on IPS, on our model and on
+# the full image, each differing from its base by the head only.
+reg('ddr_ips66_sev', DDR_BASE, 'selector', 'severity', 'IPS 66, severity head', scales=[66], head='severity')
+reg('ddr_base448_sev', DDR_BASE, 'baseline', 'severity', 'full image 448 px, severity head',
+    baseline_size=448, head='severity')
 # The same two models reading the image at 448 px (2026-12-21): only img_size
 # changes, so a 66 px patch covers twice the width of retina it covers at 896 px.
 DDR_448 = dict(DDR_BASE, img_size=448)
@@ -264,6 +270,8 @@ reg('ddr_idx66_c16_448', DDR_448, 'indexer', 'size448', 'indexer c16, image at 4
     positions='free', **C16)
 reg('ddr_idx66_c16_ev_448', DDR_448, 'indexer', 'size448', 'indexer c16, evidence head, image at 448 px',
     scales=[66], positions='free', evidence=8, **C16)
+reg('ddr_idx66_c16_448_sev', DDR_448, 'indexer', 'severity', 'indexer c16, 448 px, severity head',
+    scales=[66], positions='free', head='severity', **C16)
 
 
 # ------------------------------------------------------------------ ablations

@@ -98,5 +98,6 @@ def evaluate_split(net, ds, conf, split, criterion, save=True, tag=''):
             candidates=(net.spec.candidates.cpu().numpy() if hasattr(net, 'spec')
                         else np.zeros((0, 3), np.int64)),
             sizes=np.asarray(conf.scales), img_size=np.asarray(conf.img_size),
-            **{f'evidence_{k}': v.astype(np.float32) for k, v in (evidence or {}).items()})
+            **{f'evidence_{k}': v.astype(np.float32) for k, v in (evidence or {}).items()},
+            **({} if out.get('severity') is None else {'severity_parts': out['severity'].astype(np.float32)}))
     return met, out
