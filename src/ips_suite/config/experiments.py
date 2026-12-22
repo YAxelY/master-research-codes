@@ -270,6 +270,7 @@ reg('ddr_idx66_c16_448', DDR_448, 'indexer', 'size448', 'indexer c16, image at 4
     positions='free', **C16)
 reg('ddr_idx66_c16_ev_448', DDR_448, 'indexer', 'size448', 'indexer c16, evidence head, image at 448 px',
     scales=[66], positions='free', evidence=8, **C16)
+reg('ddr_ips66_448', DDR_448, 'selector', 'size448', 'IPS 66, image at 448 px', scales=[66])
 reg('ddr_idx66_c16_448_sev', DDR_448, 'indexer', 'severity', 'indexer c16, 448 px, severity head',
     scales=[66], positions='free', head='severity', **C16)
 

@@ -108,6 +108,8 @@ PAIRS = [
     ('ddr_base448_sev', 'ddr_base448', 'severity head on the full image at 448 px'),
     ('ddr_idx66_c16_448', 'ddr_idx66_c16', 'image at 448 px against 896 px'),
     ('ddr_idx66_c16_ev_448', 'ddr_idx66_c16_ev', 'image at 448 px against 896 px, evidence head'),
+    ('ddr_idx66_c16_448', 'ddr_ips66_448', 'indexer c16 against IPS, both at 448 px'),
+    ('ddr_ips66_448', 'ddr_ips66', 'IPS at 448 px against 896 px'),
     ('ddr_idx66_c16_448', 'ddr_base448', 'indexer c16 against the full image, both at 448 px'),
     ('ddr_idx66_c16_ev_448', 'ddr_base448', 'indexer c16 with evidence head against the full image, both at 448 px'),
     ('ddr_idx66_c16_glance', 'ddr_idx66_c16', 'evidence head and glance against neither'),
