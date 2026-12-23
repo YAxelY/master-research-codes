@@ -25,7 +25,8 @@ ANALYSIS_FILES = ['aggregate-ips-suite-v3.py', 'analysis/registry.json', 'analys
                   'analysis/probe_positions.py', 'analysis/probe_indexer.py',
                   'analysis/probe_support.py', 'analysis/probe_refute.py', 'analysis/probe_count.py',
                   'analysis/probe_ddr.py', 'analysis/probe_hiding.py',
-                  'analysis/probe_lesions_only.py', 'analysis/probe_glance_maps.py', 'analysis/probe_severity_maps.py']
+                  'analysis/probe_lesions_only.py', 'analysis/probe_glance_maps.py', 'analysis/probe_severity_maps.py',
+                  'analysis/extract_bag_features.py']
 MODULE_ORDER = [
     '__init__',
     'config/__init__', 'config/environment', 'config/experiments',

@@ -561,5 +561,24 @@
       "ddr_idx66_c16_448_sev_local,ddr_idx66_c16_448_sev_global"
     ],
     "outputs": "{out}"
+  },
+  "bag-features": {
+    "description": "frozen-feature check: bags of the trained c16 at 448 px (train, val, test)",
+    "needs": [
+      "artifacts/ddr_idx66_c16_448/checkpoints"
+    ],
+    "gpu": true,
+    "datasets": true,
+    "command": [
+      "{python}",
+      "analysis/extract_bag_features.py",
+      "--artifacts",
+      "{artifacts}",
+      "--out",
+      "{out}",
+      "--runs",
+      "ddr_idx66_c16_448"
+    ],
+    "outputs": "{out}"
   }
 }
