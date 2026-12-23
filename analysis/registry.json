@@ -1,584 +1,603 @@
 {
-  "aggregate": {
-    "description": "tables, confidence intervals, paired comparisons, setup checks",
-    "needs": [
-      "results"
-    ],
-    "gpu": false,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "aggregate-ips-suite-v3.py",
-      "{results}",
-      "--boot",
-      "2000"
-    ],
-    "outputs": "{results}/_aggregate"
-  },
-  "probe-costs": {
-    "description": "design probe 1: memory and time of IPS 66 and of the indexer design, random images",
-    "needs": [
-      "results/ddr_ips66/experiments"
-    ],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_costs.py",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-positions": {
-    "description": "design probe 2: trained IPS 66 with its own, random, oracle and free positions (validation)",
-    "needs": [
-      "artifacts/ddr_ips66/checkpoints",
-      "results/ddr_ips66/experiments"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_positions.py",
-      "--artifacts",
-      "{artifacts}",
-      "--results",
-      "{results}",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-indexer": {
-    "description": "design probe 3: tiny indexers distilled from the attention of IPS 66 (train/validation)",
-    "needs": [
-      "artifacts/ddr_ips66/checkpoints"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_indexer.py",
-      "--artifacts",
-      "{artifacts}",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-support": {
-    "description": "design probe 4 (v3): SupportNet memory and time by image size and by windows; synthetic check of the support (planted spots, ring distractors)",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_support.py",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-fair-costs": {
-    "description": "fair costs: IPS 66 as the original (no projector), IPS 66 of the suite and SupportNet, same memory accounting and image feeding, 896/1792/3584 px",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_support.py",
-      "--part",
-      "fair",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-explore": {
-    "description": "design probe 4, version 3: exploration noise in the sparsemax (design \u00a78b S1), synthetic spots, four variants of the null-entry model",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_support.py",
-      "--part",
-      "synth",
-      "--synth-set",
-      "explore",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-refute": {
-    "description": "design probe 5: falsification suite, five synthetic tasks built against design v3 (count, many, xor, quadrant, faint), SupportNet against IPS as the original code",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_refute.py",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-hier": {
-    "description": "design probe 4, version 5: coarse-to-fine selection with exact pruning (design \u00a73c) against flat selection, synthetic spots; selection time and blocks scored at 512, 2048, 3584 px",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_support.py",
-      "--part",
-      "synth",
-      "--synth-set",
-      "hier",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-floor": {
-    "description": "design probe 4, version 6: floor (design \u00a73e): weights projected on {a >= 0, sum <= 1}, against the null-entry model; with noise and with coarse-to-fine pruning; synthetic spots; selection time at 512, 2048, 3584 px",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_support.py",
-      "--part",
-      "synth",
-      "--synth-set",
-      "floor",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-refute-floor": {
-    "description": "design probe 5, version 2: falsification suite with the floor model (design \u00a73e); same images as probe-refute, IPS not rerun",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_refute.py",
-      "--models",
-      "sup_floor",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-cost": {
-    "description": "design probe 4, version 7: compute cost on the support scores (design \u00a73f), weights 0.01, 0.1, 1 against the floor alone; synthetic spots; selection time at 512, 2048, 3584 px",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_support.py",
-      "--part",
-      "synth",
-      "--synth-set",
-      "cost",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-gate": {
-    "description": "design probe 4, version 8: weights without the total limit (design \u00a73g): relu and relu against the image's median, against the floor; test images also shifted in brightness and contrast; synthetic spots; selection time at 512, 2048, 3584 px",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_support.py",
-      "--part",
-      "synth",
-      "--synth-set",
-      "gate",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-max": {
-    "description": "design probe 4, version 9: votes divided by the largest window weight (design \u00a73h), with cost 0, 0.01, 0.1, against the floor; test images also shifted in brightness and contrast; synthetic spots; selection time at 512, 2048, 3584 px",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_support.py",
-      "--part",
-      "synth",
-      "--synth-set",
-      "max",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-count": {
-    "description": "design v4 probe 1: CountNet (lesion counts, scanner priors, verifier on the windows that could change the grade, stop by Bennett's bound, alpha 0.01) on the synthetic spots, against the v3 floor model of the same run; shifts, alpha curve, selection time at 512, 2048, 3584 px",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_count.py",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-count-v2": {
-    "description": "design v4 probe 1, version 2: CountNet with logit multiplier 100 and 300 and the calibration term as a sum (first run did not converge); no floor reference (floor 0.882 in the first run); shifts, alpha curve, selection time",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_count.py",
-      "--variants",
-      "m100_sum,m300_sum",
-      "--no-floor",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-count-v3": {
-    "description": "design v4 probe 1, version 3: CountNet with the grade head fixed, thresholds fitted after each epoch (fit) or the head's own learning rate x100 (hlr); counts per image; shifts, alpha curve, selection time",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_count.py",
-      "--variants",
-      "fit,hlr",
-      "--no-floor",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-refute-count": {
-    "description": "falsification suite (design v4 \u00a75a, \u00a78a): CountNet with one count per image (count) and per quadrant (count_r2), thresholds fitted, on the count and quadrant tasks",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_refute.py",
-      "--tasks",
-      "count,quadrant",
-      "--models",
-      "count,count_r2",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-count-v5": {
-    "description": "design v4 probe 1, version 5: whole-number stop (\u00a78b) with the background started low (int_mass, prior mass 0.01) or the emptiness gate (int_gate) (\u00a78c); thresholds fitted; prior mass, gate probability and gated share by class",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_count.py",
-      "--variants",
-      "int_mass,int_gate",
-      "--no-floor",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-count-v6": {
-    "description": "design v4 probe 1, version 6: fast head (head lr x100, as hlr in version 3) with the whole-number stop (\u00a78b), without (hlr_int) and with (hlr_int_gate) the emptiness gate (\u00a78c)",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_count.py",
-      "--variants",
-      "hlr_int,hlr_int_gate",
-      "--no-floor",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-refute-faint": {
-    "description": "falsification probe, version 4: CountNet with the fast head and the whole-number stop (count_hlr_int, design chosen after probe-count-v6) on the faint task (8 l faint spots), same images as versions 1 to 3",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_refute.py",
-      "--tasks",
-      "faint",
-      "--models",
-      "count_hlr_int",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-count-v7": {
-    "description": "design v4 probe 1, version 7: the chosen design (hlr_int: fast head + whole-number stop) evaluated in grade mode and in full-read mode (stop target 'complete', \u00a78d): windows by class and share of lesion cells read",
-    "needs": [],
-    "gpu": true,
-    "datasets": false,
-    "command": [
-      "{python}",
-      "analysis/probe_count.py",
-      "--variants",
-      "hlr_int",
-      "--no-floor",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "probe-ddr": {
-    "description": "design v4 \u00a78f: short DDR probe of CountNet training (2000 train / 500 val images, 5 epochs, batch 16): control (ddr_count64e), training read floor 8, score multiplier 10, empty-image loss from epoch 2, floor + multiplier, floor without the empty loss; count and windows by grade per epoch, validation kappa; reading rule in the script",
-    "needs": [],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_ddr.py",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "hiding": {
-    "description": "interpretability: top-10 regions on lesions and kappa lost when they are hidden (test)",
-    "needs": [
-      "artifacts/ddr_base896/checkpoints",
-      "results/ddr_base896/experiments",
-      "artifacts/ddr_ips66/checkpoints",
-      "results/ddr_ips66/experiments",
-      "artifacts/ddr_idx66_c16/checkpoints",
-      "results/ddr_idx66_c16/experiments",
-      "artifacts/ddr_idx66_c32/checkpoints",
-      "results/ddr_idx66_c32/experiments"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_hiding.py",
-      "--artifacts",
-      "{artifacts}",
-      "--results",
-      "{results}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_base896,ddr_ips66,ddr_idx66_c16,ddr_idx66_c32"
-    ],
-    "outputs": "{out}"
-  },
-  "hiding-glance": {
-    "description": "the same for the evidence head and the glance",
-    "needs": [
-      "artifacts/ddr_idx66_c16_ev/checkpoints",
-      "results/ddr_idx66_c16_ev/experiments",
-      "artifacts/ddr_idx66_c16_glance/checkpoints",
-      "results/ddr_idx66_c16_glance/experiments"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_hiding.py",
-      "--artifacts",
-      "{artifacts}",
-      "--results",
-      "{results}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_idx66_c16_ev,ddr_idx66_c16_glance"
-    ],
-    "outputs": "{out}"
-  },
-  "lesions-only": {
-    "description": "do the lesion masks alone give the grade? small classifier on DDR masks against trained models, same images",
-    "needs": [
-      "results/ddr_base448/predictions",
-      "results/ddr_base896/predictions",
-      "results/ddr_ips66/predictions",
-      "results/ddr_idx66_c16/predictions"
-    ],
-    "gpu": false,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_lesions_only.py",
-      "--results",
-      "{results}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_base448,ddr_base896,ddr_ips66,ddr_idx66_c16"
-    ],
-    "outputs": "{out}"
-  },
-  "glance-maps": {
-    "description": "evidence maps of the glance against the lesion masks and the judge",
-    "needs": [
-      "artifacts/ddr_idx66_c16_glance/checkpoints"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_glance_maps.py",
-      "--artifacts",
-      "{artifacts}",
-      "--out",
-      "{out}"
-    ],
-    "outputs": "{out}"
-  },
-  "glance-maps-up": {
-    "description": "is the evidence of the corrected head on lesions (and that of the first head without glance)",
-    "needs": [
-      "artifacts/ddr_idx66_c16_ev/checkpoints",
-      "artifacts/ddr_idx66_c16_evup/checkpoints",
-      "artifacts/ddr_idx66_c16_glanceup/checkpoints"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_glance_maps.py",
-      "--artifacts",
-      "{artifacts}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_idx66_c16_ev,ddr_idx66_c16_evup,ddr_idx66_c16_glanceup"
-    ],
-    "outputs": "{out}"
-  },
-  "hiding-glance-up": {
-    "description": "the same for the corrected evidence head and its glance",
-    "needs": [
-      "artifacts/ddr_idx66_c16_evup/checkpoints",
-      "results/ddr_idx66_c16_evup/experiments",
-      "artifacts/ddr_idx66_c16_glanceup/checkpoints",
-      "results/ddr_idx66_c16_glanceup/experiments"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_hiding.py",
-      "--artifacts",
-      "{artifacts}",
-      "--results",
-      "{results}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_idx66_c16_evup,ddr_idx66_c16_glanceup"
-    ],
-    "outputs": "{out}"
-  },
-  "severity-maps": {
-    "description": "severity head: is its evidence on lesions (three models)",
-    "needs": [
-      "artifacts/ddr_ips66_sev/checkpoints",
-      "artifacts/ddr_idx66_c16_448_sev/checkpoints",
-      "artifacts/ddr_base448_sev/checkpoints"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_severity_maps.py",
-      "--artifacts",
-      "{artifacts}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_ips66_sev,ddr_idx66_c16_448_sev,ddr_base448_sev"
-    ],
-    "outputs": "{out}"
-  },
-  "step-maps": {
-    "description": "step head: is its evidence on lesions (indexer and full image at 448 px)",
-    "needs": [
-      "artifacts/ddr_idx66_c16_448_steps/checkpoints",
-      "artifacts/ddr_base448_steps/checkpoints"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_severity_maps.py",
-      "--artifacts",
-      "{artifacts}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_idx66_c16_448_steps,ddr_base448_steps"
-    ],
-    "outputs": "{out}"
-  },
-  "summary-maps": {
-    "description": "indexer summary: is the evidence on lesions (local and global)",
-    "needs": [
-      "artifacts/ddr_idx66_c16_448_sev_local/checkpoints",
-      "artifacts/ddr_idx66_c16_448_sev_global/checkpoints"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/probe_severity_maps.py",
-      "--artifacts",
-      "{artifacts}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_idx66_c16_448_sev_local,ddr_idx66_c16_448_sev_global"
-    ],
-    "outputs": "{out}"
-  },
-  "bag-features": {
-    "description": "frozen-feature check: bags of the trained c16 at 448 px (train, val, test)",
-    "needs": [
-      "artifacts/ddr_idx66_c16_448/checkpoints"
-    ],
-    "gpu": true,
-    "datasets": true,
-    "command": [
-      "{python}",
-      "analysis/extract_bag_features.py",
-      "--artifacts",
-      "{artifacts}",
-      "--out",
-      "{out}",
-      "--runs",
-      "ddr_idx66_c16_448"
-    ],
-    "outputs": "{out}"
-  }
+ "aggregate": {
+  "description": "tables, confidence intervals, paired comparisons, setup checks",
+  "needs": [
+   "results"
+  ],
+  "gpu": false,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "aggregate-ips-suite-v3.py",
+   "{results}",
+   "--boot",
+   "2000"
+  ],
+  "outputs": "{results}/_aggregate"
+ },
+ "probe-costs": {
+  "description": "design probe 1: memory and time of IPS 66 and of the indexer design, random images",
+  "needs": [
+   "results/ddr_ips66/experiments"
+  ],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_costs.py",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-positions": {
+  "description": "design probe 2: trained IPS 66 with its own, random, oracle and free positions (validation)",
+  "needs": [
+   "artifacts/ddr_ips66/checkpoints",
+   "results/ddr_ips66/experiments"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_positions.py",
+   "--artifacts",
+   "{artifacts}",
+   "--results",
+   "{results}",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-indexer": {
+  "description": "design probe 3: tiny indexers distilled from the attention of IPS 66 (train/validation)",
+  "needs": [
+   "artifacts/ddr_ips66/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_indexer.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-support": {
+  "description": "design probe 4 (v3): SupportNet memory and time by image size and by windows; synthetic check of the support (planted spots, ring distractors)",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_support.py",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-fair-costs": {
+  "description": "fair costs: IPS 66 as the original (no projector), IPS 66 of the suite and SupportNet, same memory accounting and image feeding, 896/1792/3584 px",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_support.py",
+   "--part",
+   "fair",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-explore": {
+  "description": "design probe 4, version 3: exploration noise in the sparsemax (design \u00a78b S1), synthetic spots, four variants of the null-entry model",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_support.py",
+   "--part",
+   "synth",
+   "--synth-set",
+   "explore",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-refute": {
+  "description": "design probe 5: falsification suite, five synthetic tasks built against design v3 (count, many, xor, quadrant, faint), SupportNet against IPS as the original code",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_refute.py",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-hier": {
+  "description": "design probe 4, version 5: coarse-to-fine selection with exact pruning (design \u00a73c) against flat selection, synthetic spots; selection time and blocks scored at 512, 2048, 3584 px",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_support.py",
+   "--part",
+   "synth",
+   "--synth-set",
+   "hier",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-floor": {
+  "description": "design probe 4, version 6: floor (design \u00a73e): weights projected on {a >= 0, sum <= 1}, against the null-entry model; with noise and with coarse-to-fine pruning; synthetic spots; selection time at 512, 2048, 3584 px",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_support.py",
+   "--part",
+   "synth",
+   "--synth-set",
+   "floor",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-refute-floor": {
+  "description": "design probe 5, version 2: falsification suite with the floor model (design \u00a73e); same images as probe-refute, IPS not rerun",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_refute.py",
+   "--models",
+   "sup_floor",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-cost": {
+  "description": "design probe 4, version 7: compute cost on the support scores (design \u00a73f), weights 0.01, 0.1, 1 against the floor alone; synthetic spots; selection time at 512, 2048, 3584 px",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_support.py",
+   "--part",
+   "synth",
+   "--synth-set",
+   "cost",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-gate": {
+  "description": "design probe 4, version 8: weights without the total limit (design \u00a73g): relu and relu against the image's median, against the floor; test images also shifted in brightness and contrast; synthetic spots; selection time at 512, 2048, 3584 px",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_support.py",
+   "--part",
+   "synth",
+   "--synth-set",
+   "gate",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-max": {
+  "description": "design probe 4, version 9: votes divided by the largest window weight (design \u00a73h), with cost 0, 0.01, 0.1, against the floor; test images also shifted in brightness and contrast; synthetic spots; selection time at 512, 2048, 3584 px",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_support.py",
+   "--part",
+   "synth",
+   "--synth-set",
+   "max",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-count": {
+  "description": "design v4 probe 1: CountNet (lesion counts, scanner priors, verifier on the windows that could change the grade, stop by Bennett's bound, alpha 0.01) on the synthetic spots, against the v3 floor model of the same run; shifts, alpha curve, selection time at 512, 2048, 3584 px",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_count.py",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-count-v2": {
+  "description": "design v4 probe 1, version 2: CountNet with logit multiplier 100 and 300 and the calibration term as a sum (first run did not converge); no floor reference (floor 0.882 in the first run); shifts, alpha curve, selection time",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_count.py",
+   "--variants",
+   "m100_sum,m300_sum",
+   "--no-floor",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-count-v3": {
+  "description": "design v4 probe 1, version 3: CountNet with the grade head fixed, thresholds fitted after each epoch (fit) or the head's own learning rate x100 (hlr); counts per image; shifts, alpha curve, selection time",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_count.py",
+   "--variants",
+   "fit,hlr",
+   "--no-floor",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-refute-count": {
+  "description": "falsification suite (design v4 \u00a75a, \u00a78a): CountNet with one count per image (count) and per quadrant (count_r2), thresholds fitted, on the count and quadrant tasks",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_refute.py",
+   "--tasks",
+   "count,quadrant",
+   "--models",
+   "count,count_r2",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-count-v5": {
+  "description": "design v4 probe 1, version 5: whole-number stop (\u00a78b) with the background started low (int_mass, prior mass 0.01) or the emptiness gate (int_gate) (\u00a78c); thresholds fitted; prior mass, gate probability and gated share by class",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_count.py",
+   "--variants",
+   "int_mass,int_gate",
+   "--no-floor",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-count-v6": {
+  "description": "design v4 probe 1, version 6: fast head (head lr x100, as hlr in version 3) with the whole-number stop (\u00a78b), without (hlr_int) and with (hlr_int_gate) the emptiness gate (\u00a78c)",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_count.py",
+   "--variants",
+   "hlr_int,hlr_int_gate",
+   "--no-floor",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-refute-faint": {
+  "description": "falsification probe, version 4: CountNet with the fast head and the whole-number stop (count_hlr_int, design chosen after probe-count-v6) on the faint task (8 l faint spots), same images as versions 1 to 3",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_refute.py",
+   "--tasks",
+   "faint",
+   "--models",
+   "count_hlr_int",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-count-v7": {
+  "description": "design v4 probe 1, version 7: the chosen design (hlr_int: fast head + whole-number stop) evaluated in grade mode and in full-read mode (stop target 'complete', \u00a78d): windows by class and share of lesion cells read",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/probe_count.py",
+   "--variants",
+   "hlr_int",
+   "--no-floor",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "probe-ddr": {
+  "description": "design v4 \u00a78f: short DDR probe of CountNet training (2000 train / 500 val images, 5 epochs, batch 16): control (ddr_count64e), training read floor 8, score multiplier 10, empty-image loss from epoch 2, floor + multiplier, floor without the empty loss; count and windows by grade per epoch, validation kappa; reading rule in the script",
+  "needs": [],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_ddr.py",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "hiding": {
+  "description": "interpretability: top-10 regions on lesions and kappa lost when they are hidden (test)",
+  "needs": [
+   "artifacts/ddr_base896/checkpoints",
+   "results/ddr_base896/experiments",
+   "artifacts/ddr_ips66/checkpoints",
+   "results/ddr_ips66/experiments",
+   "artifacts/ddr_idx66_c16/checkpoints",
+   "results/ddr_idx66_c16/experiments",
+   "artifacts/ddr_idx66_c32/checkpoints",
+   "results/ddr_idx66_c32/experiments"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_hiding.py",
+   "--artifacts",
+   "{artifacts}",
+   "--results",
+   "{results}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_base896,ddr_ips66,ddr_idx66_c16,ddr_idx66_c32"
+  ],
+  "outputs": "{out}"
+ },
+ "hiding-glance": {
+  "description": "the same for the evidence head and the glance",
+  "needs": [
+   "artifacts/ddr_idx66_c16_ev/checkpoints",
+   "results/ddr_idx66_c16_ev/experiments",
+   "artifacts/ddr_idx66_c16_glance/checkpoints",
+   "results/ddr_idx66_c16_glance/experiments"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_hiding.py",
+   "--artifacts",
+   "{artifacts}",
+   "--results",
+   "{results}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_ev,ddr_idx66_c16_glance"
+  ],
+  "outputs": "{out}"
+ },
+ "lesions-only": {
+  "description": "do the lesion masks alone give the grade? small classifier on DDR masks against trained models, same images",
+  "needs": [
+   "results/ddr_base448/predictions",
+   "results/ddr_base896/predictions",
+   "results/ddr_ips66/predictions",
+   "results/ddr_idx66_c16/predictions"
+  ],
+  "gpu": false,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_lesions_only.py",
+   "--results",
+   "{results}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_base448,ddr_base896,ddr_ips66,ddr_idx66_c16"
+  ],
+  "outputs": "{out}"
+ },
+ "glance-maps": {
+  "description": "evidence maps of the glance against the lesion masks and the judge",
+  "needs": [
+   "artifacts/ddr_idx66_c16_glance/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_glance_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
+ },
+ "glance-maps-up": {
+  "description": "is the evidence of the corrected head on lesions (and that of the first head without glance)",
+  "needs": [
+   "artifacts/ddr_idx66_c16_ev/checkpoints",
+   "artifacts/ddr_idx66_c16_evup/checkpoints",
+   "artifacts/ddr_idx66_c16_glanceup/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_glance_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_ev,ddr_idx66_c16_evup,ddr_idx66_c16_glanceup"
+  ],
+  "outputs": "{out}"
+ },
+ "hiding-glance-up": {
+  "description": "the same for the corrected evidence head and its glance",
+  "needs": [
+   "artifacts/ddr_idx66_c16_evup/checkpoints",
+   "results/ddr_idx66_c16_evup/experiments",
+   "artifacts/ddr_idx66_c16_glanceup/checkpoints",
+   "results/ddr_idx66_c16_glanceup/experiments"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_hiding.py",
+   "--artifacts",
+   "{artifacts}",
+   "--results",
+   "{results}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_evup,ddr_idx66_c16_glanceup"
+  ],
+  "outputs": "{out}"
+ },
+ "severity-maps": {
+  "description": "severity head: is its evidence on lesions (three models)",
+  "needs": [
+   "artifacts/ddr_ips66_sev/checkpoints",
+   "artifacts/ddr_idx66_c16_448_sev/checkpoints",
+   "artifacts/ddr_base448_sev/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_severity_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_ips66_sev,ddr_idx66_c16_448_sev,ddr_base448_sev"
+  ],
+  "outputs": "{out}"
+ },
+ "step-maps": {
+  "description": "step head: is its evidence on lesions (indexer and full image at 448 px)",
+  "needs": [
+   "artifacts/ddr_idx66_c16_448_steps/checkpoints",
+   "artifacts/ddr_base448_steps/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_severity_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_448_steps,ddr_base448_steps"
+  ],
+  "outputs": "{out}"
+ },
+ "summary-maps": {
+  "description": "indexer summary: is the evidence on lesions (local and global)",
+  "needs": [
+   "artifacts/ddr_idx66_c16_448_sev_local/checkpoints",
+   "artifacts/ddr_idx66_c16_448_sev_global/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_severity_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_448_sev_local,ddr_idx66_c16_448_sev_global"
+  ],
+  "outputs": "{out}"
+ },
+ "bag-features": {
+  "description": "frozen-feature check: bags of the trained c16 at 448 px (train, val, test)",
+  "needs": [
+   "artifacts/ddr_idx66_c16_448/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/extract_bag_features.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_448"
+  ],
+  "outputs": "{out}"
+ },
+ "ws-maps": {
+  "description": "warm-started step head: is its evidence on lesions (indexer c16 at 448 px)",
+  "needs": [
+   "artifacts/ddr_idx66_c16_448_steps_ws/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_severity_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_448_steps_ws"
+  ],
+  "outputs": "{out}"
+ }
 }
