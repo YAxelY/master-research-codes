@@ -317,7 +317,7 @@ class IndexerNet(SelectorNet):
             rc = self.random_positions(self.M, H, W, self.device)
         else:
             rc = self.select_rc(img)
-        if self.training:
+        if self.training and not self.body_frozen:      # frozen: the indexer stays as loaded
             self.distill(img, rc)
         keep = self._with_sid(rc.to(self.device))
         return (keep, [keep]) if return_stages else keep

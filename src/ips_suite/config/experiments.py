@@ -279,6 +279,17 @@ reg('ddr_idx66_c16_448_steps', DDR_448, 'indexer', 'steps', 'indexer c16, 448 px
     scales=[66], positions='free', head='steps', **C16)
 reg('ddr_base448_steps', DDR_BASE, 'baseline', 'steps', 'full image 448 px, step head',
     baseline_size=448, head='steps')
+# Warm start (2026-12-23, own-work/designs/2026-12-23_warm-start): the step
+# head on the trained ddr_idx66_c16_448 (frozen-feature check: 0.760 on its
+# fixed bags, 0.689 from scratch). Head alone for 4 epochs, then everything
+# fine-tuned, 20 epochs, body lr 2e-5, head lr 1e-3. _ft: the same recipe with
+# the model's own head, the control for the 20 extra epochs.
+WARM = dict(DDR_448, init_from='ddr_idx66_c16_448', head_epochs=4, head_lr_mult=50,
+            n_epoch=20, n_epoch_warmup=1, lr=2e-5)
+reg('ddr_idx66_c16_448_steps_ws', WARM, 'indexer', 'warmstart', 'indexer c16, 448 px, step head, warm start',
+    scales=[66], positions='free', head='steps', **dict(C16, idx_warmup_epochs=0))
+reg('ddr_idx66_c16_448_ft', WARM, 'indexer', 'warmstart', 'indexer c16, 448 px, own head, same fine-tuning',
+    scales=[66], positions='free', **dict(C16, idx_warmup_epochs=0))
 # Indexer summary (2026-12-22, own-work/designs/2026-12-22_indexer-summary): the
 # indexer's features scale each patch's evidence; differs from
 # ddr_idx66_c16_448_sev by `summary` only.

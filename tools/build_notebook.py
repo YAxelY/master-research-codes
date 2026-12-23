@@ -34,7 +34,7 @@ MODULE_ORDER = [
     'models/__init__', 'models/encoder', 'models/attention', 'models/descriptors', 'models/evidence', 'models/severity', 'models/selector', 'models/indexer', 'models/support', 'models/count',
     'models/cascade', 'models/reference', 'models/batching', 'models/factory',
     'training/__init__', 'training/schedule', 'training/profiler', 'training/epoch',
-    'training/hub', 'training/runner',
+    'training/hub', 'training/warmstart', 'training/runner',
     'evaluation/__init__', 'evaluation/metrics', 'evaluation/splits',
     'evaluation/selection', 'evaluation/localisation', 'evaluation/benchmark',
     '__main__',

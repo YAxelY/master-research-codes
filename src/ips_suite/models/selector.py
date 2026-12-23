@@ -213,7 +213,7 @@ class SelectorNet(nn.Module):
             mem_emb   = all_emb[top]
             mem_coord = all_coord[top]
 
-        if was_training:
+        if was_training and not self.body_frozen:
             self.encoder.train(); self.projector.train(); self.transf.train()
             if self.scale_emb is not None:
                 self.scale_emb.train()
@@ -322,7 +322,23 @@ class SelectorNet(nn.Module):
             raise RuntimeError("evidence head: no context for this batch")
         return self._context
 
+    body_frozen = False     # warm start (training/warmstart.py): only the head learns
+
+    def train(self, mode=True):
+        """While the body is frozen, every child but the head stays in eval mode."""
+        super().train(mode)
+        if mode and self.body_frozen:
+            from ips_suite.training.warmstart import head_module
+            head = head_module(self)
+            for m in self.children():
+                if m is not head:
+                    m.eval()
+        return self
+
     def optim_groups(self, conf):
+        if conf.get('init_from'):
+            from ips_suite.training.warmstart import optim_groups
+            return optim_groups(self, conf)
         if self.severity is None:
             return list(self.parameters())
         from ips_suite.models.severity import optim_groups

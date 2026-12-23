@@ -18,6 +18,7 @@ from ips_suite.evaluation.splits import evaluate_split
 from ips_suite.models.factory import build_model, cost_report, efficiency_profile
 from ips_suite.training.epoch import IMAGE_MODELS, run_epoch
 from ips_suite.training.hub import CLAIMS, HUB, RunFiles
+from ips_suite.training.warmstart import load_init, set_body_frozen
 from ips_suite.config import experiments
 
 
@@ -121,6 +122,8 @@ def run(name, seed, n_epoch=None):
     val_loader = build_loader(conf, ds_va, train=False)
 
     net = build_model(conf, device)
+    if conf.get('init_from'):              # warm start: trained body, new head
+        load_init(net, conf, device)
     cost = cost_report(conf, net)
     cost.update(efficiency_profile(conf, net))
     print(f"  parameters         : {cost['params']/1e6:.2f} M"
@@ -164,6 +167,8 @@ def run(name, seed, n_epoch=None):
             net.reseed(seed_of_epoch)
         if hasattr(net, 'set_epoch'):          # IndexerNet: random positions in warm-up
             net.set_epoch(ep)
+        if conf.get('head_epochs'):            # warm start: only the head learns first
+            set_body_frozen(net, ep < conf.head_epochs)
         tr = run_epoch(net, train_loader, conf, device, optimizer, ep,
                        criterion, is_base)
         if not is_base:
