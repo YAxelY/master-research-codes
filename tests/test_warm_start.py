@@ -55,7 +55,7 @@ def snapshot(net):
 
 def test_runs_differ_from_their_references_by_the_recipe_only():
     ws, st, ft = (vars(make_conf(n, 42)) for n in (WS, 'ddr_idx66_c16_448_steps', FT))
-    recipe = {'init_from', 'head_epochs', 'head_lr_mult', 'n_epoch', 'n_epoch_warmup', 'lr', 'idx_warmup_epochs'}
+    recipe = {'init_from', 'head_epochs', 'head_lr_mult', 'n_epoch_warmup', 'lr', 'idx_warmup_epochs'}
     assert {k for k in ws.keys() | st.keys() if ws.get(k) != st.get(k)} == recipe | {'name', 'run_name'}
     assert {k for k in ws.keys() | ft.keys() if ws.get(k) != ft.get(k)} == {'head', 'name', 'run_name'}
     assert ws['init_from'] == SRC and ws['head_epochs'] < ws['n_epoch']
