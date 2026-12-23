@@ -121,7 +121,8 @@ def fit(model, tr, va, te, epochs=60, lr=1e-3, bs=256, seed=0):
         if kv > best[0]:
             best = (kv, {'epoch': ep + 1, 'train': kappa(tr['y'].numpy(), predict(tr)), 'val': kv,
                          'test': kappa(te['y'].numpy(), predict(te)),
-                         'test_pred_classes': np.bincount(predict(te), minlength=5).tolist()})
+                         'test_pred_classes': np.bincount(predict(te), minlength=5).tolist(),
+                         'test_pred': predict(te).tolist()})
     return best[1]
 
 
@@ -138,12 +139,14 @@ def main():
     D, C = tr['h'].shape[-1], tr['own'].shape[-1]
     res = {'own': {s: kappa(d['y'].numpy(), d['own'].argmax(1)) for s, d in
                    (('train', tr), ('val', va), ('test', te))}}
-    print('own', res['own'], flush=True)
+    res['own']['test_pred'] = te['own'].argmax(1).tolist()
+    res['test_y'] = te['y'].tolist()
+    print('own', {k: v for k, v in res['own'].items() if k != 'test_pred'}, flush=True)
     for name, mk in heads(D, C).items():
         if a.only and name not in a.only.split(','):
             continue
         res[name] = fit(mk(), tr, va, te, epochs=a.epochs, lr=a.lr)
-        print(name, {k: (round(v, 4) if isinstance(v, float) else v) for k, v in res[name].items()}, flush=True)
+        print(name, {k: (round(v, 4) if isinstance(v, float) else v) for k, v in res[name].items() if k != 'test_pred'}, flush=True)
     if a.out:
         Path(a.out).write_text(json.dumps(res, indent=1, default=float))
 
