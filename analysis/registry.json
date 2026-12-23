@@ -586,7 +586,7 @@
   "needs": [
    "artifacts/ddr_idx66_c16_448_steps_ws/checkpoints"
   ],
-  "gpu": true,
+  "gpu": false,
   "datasets": true,
   "command": [
    "{python}",
