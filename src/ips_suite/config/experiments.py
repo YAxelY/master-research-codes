@@ -297,6 +297,12 @@ reg('ddr_idx66_c16_448_ft', WARM, 'indexer', 'warmstart', 'indexer c16, 448 px, 
 # idx_tile only.
 reg('ddr_idx66_c16_448_t256', DDR_448, 'indexer', 'tiled', 'indexer c16, 448 px, tiled indexer',
     scales=[66], positions='free', idx_tile=256, **C16)
+# GMIC-style control (2026-12-28, own-work/designs/2026-12-28_gmic-control): the
+# same indexer trained by the grade (top-t pooled saliency per grade step, BCE,
+# after GMIC arXiv:2002.07613) instead of distillation; differs from
+# ddr_idx66_c16_448 by idx_train only.
+reg('ddr_idx66_c16_448_gmic', DDR_448, 'indexer', 'gmic', 'indexer c16, 448 px, trained by the grade (GMIC-style)',
+    scales=[66], positions='free', idx_train='grade', **C16)
 # Indexer summary (2026-12-22, own-work/designs/2026-12-22_indexer-summary): the
 # indexer's features scale each patch's evidence; differs from
 # ddr_idx66_c16_448_sev by `summary` only.

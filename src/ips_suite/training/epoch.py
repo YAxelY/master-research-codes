@@ -34,6 +34,7 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
     has_step = hasattr(net, 'step')
     is_cascade = hasattr(net, 'cascade')
     dev_aug = bool(getattr(loader.dataset, 'aug_on_device', False))
+    wants_label = train and bool(getattr(net, 'wants_label', False))   # grade-trained indexer
 
     def stack(xs):
         return np.stack(xs) if xs else None
@@ -154,6 +155,8 @@ def run_epoch(net, loader, conf, device, optimizer=None, epoch=0,
         it += 1
         for k in range(imgs.shape[0]):
             with prof.phase('select'):
+                if wants_label:
+                    net.label = labels[k]
                 if collect and is_cascade:
                     coords, stages = net.ips(imgs[k], return_stages=True)
                 else:

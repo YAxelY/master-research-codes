@@ -612,5 +612,72 @@
    "{out}"
   ],
   "outputs": "{out}"
+ },
+ "hiding-448": {
+  "description": "interpretability at 448 px: top-10 regions on lesions and kappa lost when they are hidden (test), indexer c16 and IPS 66 at 448 px",
+  "needs": [
+   "artifacts/ddr_idx66_c16_448/checkpoints",
+   "results/ddr_idx66_c16_448/experiments",
+   "artifacts/ddr_ips66_448/checkpoints",
+   "results/ddr_ips66_448/experiments"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_hiding.py",
+   "--artifacts",
+   "{artifacts}",
+   "--results",
+   "{results}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_448,ddr_ips66_448"
+  ],
+  "outputs": "{out}"
+ },
+ "hiding-base448": {
+  "description": "the same for the full image at 448 px (Grad-CAM squares; it reads 896 px images, so a run of its own)",
+  "needs": [
+   "artifacts/ddr_base448/checkpoints",
+   "results/ddr_base448/experiments"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_hiding.py",
+   "--artifacts",
+   "{artifacts}",
+   "--results",
+   "{results}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_base448"
+  ],
+  "outputs": "{out}"
+ },
+ "plain-maps": {
+  "description": "maps of models without a severity head against the lesions (place AUC as severity-maps): Grad-CAM of the full image 448, attention and indexer scores of c16 and IPS 66 at 448 px",
+  "needs": [
+   "artifacts/ddr_base448/checkpoints",
+   "artifacts/ddr_idx66_c16_448/checkpoints",
+   "artifacts/ddr_ips66_448/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_plain_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_base448,ddr_idx66_c16_448,ddr_ips66_448"
+  ],
+  "outputs": "{out}"
  }
 }

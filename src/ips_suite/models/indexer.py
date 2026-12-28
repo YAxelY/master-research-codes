@@ -48,6 +48,16 @@ pass without gradient). Same scores and running statistics as the full pass;
 the gradient does not go through the batch statistics. The image may stay on
 the CPU (loading 'lazy'): only tiles, windows and patches reach the device.
 
+Grade-trained indexer (`idx_train='grade'`, design of 2026-12-28,
+own-work/designs/2026-12-28_gmic-control): the control for the distillation,
+after GMIC (Shen et al., arXiv:2002.07613): the indexer outputs one saliency map
+per grade step (grade >= c, c = 1..C-1, sigmoid), pooled over the image by the
+mean of its top `idx_top_t` share of cells, and is trained by the binary
+cross-entropy of these against the label; patches are chosen on the sum of the
+maps, each min-max normalised (GMIC's retrieval). Not taken from GMIC:
+the L1 term on the maps, the fusion module, its local network. Same network body, optimiser, learning rate, per-image steps, warm-up and
+selection as the distillation: only the training signal differs.
+
 Not in this version (see the design document): augmentation of patches only.
 """
 
@@ -90,7 +100,7 @@ class Indexer(nn.Module):
     """A few convolutions, one score per cell. Default (cell 8, context 111):
     3 strided convolutions (stride 8) and 2 dilated ones (dilation 2 and 4)."""
 
-    def __init__(self, widths=(16, 32, 64), n_in=3, cell=STRIDE, context=111, n_evidence=0):
+    def __init__(self, widths=(16, 32, 64), n_in=3, cell=STRIDE, context=111, n_evidence=0, n_out=1):
         super().__init__()
         if (cell, context) not in LAYOUTS:
             raise ValueError(f"indexer layout (cell {cell}, context {context}) not in {sorted(LAYOUTS)}")
@@ -102,13 +112,19 @@ class Indexer(nn.Module):
             layers += [nn.Conv2d(i_ch, o, k, st, padding=(d if k == 3 else 0), dilation=d, bias=False),
                        nn.BatchNorm2d(o), nn.ReLU(inplace=True)]
             i_ch = o
-        self.body = nn.Sequential(*layers, nn.Conv2d(i_ch, 1, 1))
+        self.n_out = int(n_out)
+        self.body = nn.Sequential(*layers, nn.Conv2d(i_ch, self.n_out, 1))
         self.evidence = None
         if n_evidence:
             self.evidence = nn.Conv2d(i_ch, n_evidence, 1)
             nn.init.constant_(self.evidence.bias, -2.0)      # as the evidence head
 
     def forward(self, x):                       # (B, C, H, W) -> (B, H/cell, W/cell)
+        if self.n_out > 1:                      # grade-trained: as GMIC's retrieval (Alg. 1),
+            a = torch.sigmoid(self.body(x))     # each map min-max normalised, then summed
+            lo = a.amin((2, 3), keepdim=True)
+            hi = a.amax((2, 3), keepdim=True)
+            return ((a - lo) / (hi - lo).clamp_min(1e-12)).sum(1)
         return self.body(x)[:, 0]
 
     def score_and_evidence(self, x):
@@ -266,15 +282,23 @@ class IndexerNet(SelectorNet):
         self.indexer = Indexer(tuple(conf.get('indexer_widths', (16, 32, 64))), conf.n_chan_in,
                                cell=int(conf.get('idx_cell', STRIDE)),
                                context=int(conf.get('idx_context', 111)),
-                               n_evidence=self.n_evidence if self.glance else 0)
+                               n_evidence=self.n_evidence if self.glance else 0,
+                               n_out=1 if conf.get('idx_train', 'distill') == 'distill' else conf.n_class - 1)
+        self.idx_train = conf.get('idx_train', 'distill')
+        if self.idx_train not in ('distill', 'grade'):
+            raise ValueError(f"idx_train: {self.idx_train}")
+        self.top_t = float(conf.get('idx_top_t', 0.02))
+        self.label = None                                    # set by the epoch loop (wants_label)
         self._glance = None                                  # (image, statistics), used once
         self.tile = conf.get('idx_tile')
         if self.tile is not None:
             self.tile = int(self.tile)
             if self.tile % self.indexer.cell:
                 raise ValueError(f"idx_tile {self.tile}: a multiple of the cell ({self.indexer.cell} px)")
-            if self.glance or conf.get('summary') is not None:
-                raise ValueError("idx_tile: not with glance or summary")
+            if self.glance or conf.get('summary') is not None or self.idx_train != 'distill':
+                raise ValueError("idx_tile: not with glance, summary or the grade-trained indexer")
+        if self.idx_train == 'grade' and (self.glance or conf.get('summary') is not None):
+            raise ValueError("idx_train 'grade': not with glance or summary")
         self.summary = conf.get('summary')
         self._summary_scale, self._summary_cache = None, None
         if self.summary is not None:
@@ -474,7 +498,10 @@ class IndexerNet(SelectorNet):
         else:
             rc = self.select_rc(img)
         if self.training and not self.body_frozen:      # frozen: the indexer stays as loaded
-            self.distill(img, rc)
+            if self.idx_train == 'grade':
+                self.grade_step(img)
+            else:
+                self.distill(img, rc)
         keep = self._with_sid(rc.to(self.device))
         return (keep, [keep]) if return_stages else keep
 
@@ -529,6 +556,31 @@ class IndexerNet(SelectorNet):
             loss.backward()
             self.idx_opt.step()
             self.idx_opt.zero_grad(set_to_none=True)   # the main optimiser never sees them
+
+    @property
+    def wants_label(self):
+        return self.idx_train == 'grade'
+
+    def grade_step(self, img):
+        """One step of the grade-trained indexer (GMIC's global module): BCE of
+        the top-t pooled saliency of each step 'grade >= c' against the label."""
+        if self.label is None:
+            raise RuntimeError("grade-trained indexer: no label (epoch loop must set net.label)")
+        y = int(self.label)
+        self.label = None
+        with torch.enable_grad():
+            self.indexer.train()
+            a = self.indexer.body(img.unsqueeze(0).to(self.device))[0].float()      # (C-1, h, w)
+            sal = torch.sigmoid(a).flatten(1)
+            k = max(1, int(round(self.top_t * sal.shape[1])))
+            pooled = sal.topk(k, dim=1).values.mean(1).clamp(1e-6, 1 - 1e-6)       # (C-1,)
+            target = (torch.arange(1, a.shape[0] + 1, device=a.device) <= y).float()
+            loss = F.binary_cross_entropy(pooled, target)
+            self._kl.append(float(loss.detach()))
+            self.idx_opt.zero_grad(set_to_none=True)
+            loss.backward()
+            self.idx_opt.step()
+            self.idx_opt.zero_grad(set_to_none=True)
 
     @torch.no_grad()
     def score_map(self, img):
