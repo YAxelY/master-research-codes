@@ -599,5 +599,18 @@
    "ddr_idx66_c16_448_steps_ws"
   ],
   "outputs": "{out}"
+ },
+ "size-sweep": {
+  "description": "memory and time against input size (448-1792 px): full image, IPS 66, indexer c16; random images",
+  "needs": [],
+  "gpu": true,
+  "datasets": false,
+  "command": [
+   "{python}",
+   "analysis/size_sweep.py",
+   "--out",
+   "{out}"
+  ],
+  "outputs": "{out}"
  }
 }
