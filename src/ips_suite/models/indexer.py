@@ -40,8 +40,15 @@ gradient reaches the indexer through this path (the main optimiser updates it
 beside the distillation). The factor starts at 1, so the model starts as the
 severity head alone.
 
-Not in this version (see the design document): reading the image in tiles,
-the indexer gradient on windows only, augmentation of patches only.
+Tiles (`idx_tile`, px, design of 2026-12-28, own-work/designs/2026-12-28_tiled-indexer):
+the selection pass reads the image tile by tile (same score map), and the
+distillation computes the indexer only on windows around its M + n_explore
+cells, BatchNorm normalised with the whole image's statistics (from a tiled
+pass without gradient). Same scores and running statistics as the full pass;
+the gradient does not go through the batch statistics. The image may stay on
+the CPU (loading 'lazy'): only tiles, windows and patches reach the device.
+
+Not in this version (see the design document): augmentation of patches only.
 """
 
 import math
@@ -109,6 +116,146 @@ class Indexer(nn.Module):
         t = self.body[:-1](x)
         return self.body[-1](t)[:, 0], F.softplus(self.evidence(t))
 
+    # ------------------------------------------------------------ tiles
+    # Design of 2026-12-28 (topic: own-work/designs/2026-12-28_tiled-indexer).
+    # An output of the convolutions depends on a fixed span of input pixels;
+    # a crop that holds that span, and starts on a multiple of the cell (so
+    # that every layer's grid lines up), gives the same output. Hence:
+    #   tiled_scores   the score map, tile by tile, with the same values
+    #   batch_stats    the BatchNorm statistics of the whole image, tile by tile
+    #   window_scores  scores at a few cells from windows only, BatchNorm
+    #                  normalised with the whole image's statistics
+    # Only one tile or window is on the device at a time: the image may stay
+    # on the CPU, and the memory does not grow with the image.
+    def geometry(self, upto):
+        """(stride, offset, span) in px of the output of body[:upto]: output
+        index j depends on input pixels j*stride - offset .. + span - 1."""
+        s, P, R = 1, 0, 1
+        for m in self.body[:upto]:
+            if isinstance(m, nn.Conv2d):
+                st, d, k, pad = m.stride[0], m.dilation[0], m.kernel_size[0], m.padding[0]
+                P += pad * s
+                R += (k - 1) * d * s
+                s *= st
+        return s, P, R
+
+    def out_len(self, n, upto):
+        for m in self.body[:upto]:
+            if isinstance(m, nn.Conv2d):
+                st, d, k, pad = m.stride[0], m.dilation[0], m.kernel_size[0], m.padding[0]
+                n = (n + 2 * pad - d * (k - 1) - 1) // st + 1
+        return n
+
+    def run(self, x, upto=None, stats=None):
+        """body[:upto] on x (B, C, h, w); with `stats` [(mean, var), ...] every
+        BatchNorm normalises with these (constants) instead of its own mode."""
+        layers = self.body if upto is None else self.body[:upto]
+        i = 0
+        for m in layers:
+            if isinstance(m, nn.BatchNorm2d):
+                if stats is not None:
+                    mean, var = stats[i][0], stats[i][1]
+                    x = F.batch_norm(x, mean, var, m.weight, m.bias, False, 0.0, m.eps)
+                else:
+                    x = m(x)
+                i += 1
+            else:
+                x = m(x)
+        return x
+
+    def _span(self, j0, j1, n, upto):
+        """Crop [c0, c1) of an axis of n px that gives outputs j0 .. j1 - 1."""
+        s, P, R = self.geometry(upto)
+        c0 = max(0, j0 * s - P) // self.cell * self.cell
+        c1 = min(n, (j1 - 1) * s - P + R)
+        return c0, c1, c0 // s
+
+    def tiles(self, img, tile, upto=None, stats=None, device=None):
+        """Output blocks of body[:upto] on one image (C, H, W), any device:
+        yields (block (C', bh, bw), row0, col0) in output indices."""
+        upto = len(self.body) if upto is None else upto
+        H, W = img.shape[-2:]
+        s = self.geometry(upto)[0]
+        bt = max(1, int(tile) // s)
+        h, w = self.out_len(H, upto), self.out_len(W, upto)
+        device = device or next(self.parameters()).device
+        for r0 in range(0, h, bt):
+            r1 = min(h, r0 + bt)
+            a0, a1, ro = self._span(r0, r1, H, upto)
+            for q0 in range(0, w, bt):
+                q1 = min(w, q0 + bt)
+                b0, b1, co = self._span(q0, q1, W, upto)
+                crop = img[:, a0:a1, b0:b1].unsqueeze(0).to(device)
+                out = self.run(crop, upto, stats)[0]
+                yield out[:, r0 - ro:r1 - ro, q0 - co:q1 - co], r0, q0
+
+    @torch.no_grad()
+    def tiled_scores(self, img, tile):
+        """Score map (h, w) of one image, tile by tile (the module's own mode)."""
+        H, W = img.shape[-2:]
+        dev = next(self.parameters()).device
+        L = len(self.body)
+        out = torch.empty(self.out_len(H, L), self.out_len(W, L), device=dev)
+        for b, r0, q0 in self.tiles(img, tile):
+            out[r0:r0 + b.shape[1], q0:q0 + b.shape[2]] = b[0]
+        return out
+
+    @torch.no_grad()
+    def batch_stats(self, img, tile):
+        """Per BatchNorm, (mean, biased var, n) over the whole image, as a
+        training-mode pass would compute them, tile by tile."""
+        stats = []
+        for u, m in enumerate(self.body):
+            if not isinstance(m, nn.BatchNorm2d):
+                continue
+            tot = sq = 0.0
+            n = 0
+            for b, _, _ in self.tiles(img, tile, upto=u, stats=stats):
+                b = b.double()
+                tot = tot + b.sum((1, 2))
+                sq = sq + (b * b).sum((1, 2))
+                n += b.shape[1] * b.shape[2]
+            mean = tot / n
+            stats.append(((mean).float(), (sq / n - mean * mean).clamp_min(0).float(), n))
+        return stats
+
+    def window_scores(self, img, cells, stats):
+        """Scores at cells (n, 2) of the score map from windows around them,
+        BatchNorm with `stats` as constants. With gradient if enabled."""
+        H, W = img.shape[-2:]
+        dev = next(self.parameters()).device
+        L = len(self.body)
+        out = torch.empty(cells.shape[0], device=dev)
+        spans = [(self._span(int(r), int(r) + 1, H, L), self._span(int(c), int(c) + 1, W, L))
+                 for r, c in cells.tolist()]
+        groups = {}
+        for i, ((a0, a1, _), (b0, b1, _)) in enumerate(spans):
+            groups.setdefault((a1 - a0, b1 - b0), []).append(i)
+        parts = []
+        for idx in groups.values():
+            crops = torch.stack([img[:, spans[i][0][0]:spans[i][0][1], spans[i][1][0]:spans[i][1][1]]
+                                 for i in idx]).to(dev)
+            o = self.run(crops, None, stats)[:, 0]
+            rr = torch.tensor([int(cells[i, 0]) - spans[i][0][2] for i in idx], device=dev)
+            cc = torch.tensor([int(cells[i, 1]) - spans[i][1][2] for i in idx], device=dev)
+            parts.append((idx, o[torch.arange(len(idx), device=dev), rr, cc]))
+        order = torch.tensor([i for idx, _ in parts for i in idx], device=dev)
+        vals = torch.cat([v for _, v in parts])
+        return vals[torch.argsort(order)]
+
+    @torch.no_grad()
+    def update_running_stats(self, stats):
+        """The running statistics as one training-mode pass on the image would leave them."""
+        i = 0
+        for m in self.body:
+            if isinstance(m, nn.BatchNorm2d):
+                mean, var, n = stats[i]
+                mom = m.momentum
+                m.running_mean.mul_(1 - mom).add_(mom * mean)
+                m.running_var.mul_(1 - mom).add_(mom * var * n / max(n - 1, 1))
+                m.num_batches_tracked += 1
+                i += 1
+
 
 class IndexerNet(SelectorNet):
 
@@ -121,6 +268,13 @@ class IndexerNet(SelectorNet):
                                context=int(conf.get('idx_context', 111)),
                                n_evidence=self.n_evidence if self.glance else 0)
         self._glance = None                                  # (image, statistics), used once
+        self.tile = conf.get('idx_tile')
+        if self.tile is not None:
+            self.tile = int(self.tile)
+            if self.tile % self.indexer.cell:
+                raise ValueError(f"idx_tile {self.tile}: a multiple of the cell ({self.indexer.cell} px)")
+            if self.glance or conf.get('summary') is not None:
+                raise ValueError("idx_tile: not with glance or summary")
         self.summary = conf.get('summary')
         self._summary_scale, self._summary_cache = None, None
         if self.summary is not None:
@@ -207,7 +361,7 @@ class IndexerNet(SelectorNet):
     def index_scores(self, img):
         was = self.indexer.training
         self.indexer.eval()
-        x = img.unsqueeze(0).to(self.device)
+        x = None if self.tile else img.unsqueeze(0).to(self.device)
         if self.glance:
             s, e = self.indexer.score_and_evidence(x)
             s = s[0]
@@ -216,6 +370,8 @@ class IndexerNet(SelectorNet):
             f = self.indexer.body[:-1](x)
             s = self.indexer.body[-1](f)[0, 0]
             self._summary_cache = (img, f[0])
+        elif self.tile:
+            s = self.indexer.tiled_scores(img, self.tile)
         else:
             s = self.indexer(x)[0]
         self.indexer.train(was)
@@ -340,6 +496,20 @@ class IndexerNet(SelectorNet):
             m.train(w)
         with torch.enable_grad():
             self.indexer.train()
+            if self.tile:                        # windows only, whole-image statistics
+                L = len(self.indexer.body)
+                shape = (self.indexer.out_len(H, L), self.indexer.out_len(W, L))
+                cells = self.cells_of(allrc, shape)
+                stats = self.indexer.batch_stats(img, self.tile)
+                q = F.log_softmax(self.indexer.window_scores(img, cells, stats).float(), 0)
+                self.indexer.update_running_stats(stats)
+                loss = F.kl_div(q, F.softmax(target.float(), 0), reduction='sum')
+                self._kl.append(float(loss.detach()))
+                self.idx_opt.zero_grad(set_to_none=True)
+                loss.backward()
+                self.idx_opt.step()
+                self.idx_opt.zero_grad(set_to_none=True)
+                return
             x = img.unsqueeze(0).to(self.device)
             if self.glance:
                 s, e = self.indexer.score_and_evidence(x)

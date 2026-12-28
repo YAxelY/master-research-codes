@@ -291,6 +291,12 @@ reg('ddr_idx66_c16_448_steps_ws', WARM, 'indexer', 'warmstart', 'indexer c16, 44
     scales=[66], positions='free', head='steps', **dict(C16, idx_warmup_epochs=0))
 reg('ddr_idx66_c16_448_ft', WARM, 'indexer', 'warmstart', 'indexer c16, 448 px, own head, same fine-tuning',
     scales=[66], positions='free', **dict(C16, idx_warmup_epochs=0))
+# Tiled indexer (2026-12-28, own-work/designs/2026-12-28_tiled-indexer): the
+# indexer reads the image in tiles of 256 px and distils on windows only, so
+# its memory does not grow with the image; differs from ddr_idx66_c16_448 by
+# idx_tile only.
+reg('ddr_idx66_c16_448_t256', DDR_448, 'indexer', 'tiled', 'indexer c16, 448 px, tiled indexer',
+    scales=[66], positions='free', idx_tile=256, **C16)
 # Indexer summary (2026-12-22, own-work/designs/2026-12-22_indexer-summary): the
 # indexer's features scale each patch's evidence; differs from
 # ddr_idx66_c16_448_sev by `summary` only.

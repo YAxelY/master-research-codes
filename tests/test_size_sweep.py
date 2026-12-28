@@ -14,7 +14,9 @@ sys.path[:0] = [str(REPO / 'src'), str(REPO / 'analysis')]
 from ips_suite.config.experiments import REGISTRY                     # noqa: E402
 from size_sweep import MODELS, conf_at                                # noqa: E402
 
-ALLOWED = {'full': {'img_size', 'baseline_size'}, 'ips66': {'img_size'}, 'c16': {'img_size', 'idx_warmup_epochs'}}
+ALLOWED = {'full': {'img_size', 'baseline_size'}, 'ips66': {'img_size'}, 'c16': {'img_size', 'idx_warmup_epochs'},
+           'c16t': {'img_size', 'idx_warmup_epochs'}, 'ips66_lazy': {'img_size', 'loading'},
+           'c16t_lazy': {'img_size', 'idx_warmup_epochs', 'loading'}}
 
 
 @pytest.mark.parametrize('model', MODELS)
