@@ -266,6 +266,8 @@ reg('ddr_base448_sev', DDR_BASE, 'baseline', 'severity', 'full image 448 px, sev
 # The same two models reading the image at 448 px (2026-12-21): only img_size
 # changes, so a 66 px patch covers twice the width of retina it covers at 896 px.
 DDR_448 = dict(DDR_BASE, img_size=448)
+reg('ddr_gmic_448', DDR_448, 'gmic', 'gmic', 'GMIC (Shen et al. 2021) trained on DDR, 448 px, K=6 crops of 66 px',
+    aggregator='gated', scales=[66], gmic_K=6, gmic_crop=66, gmic_top_t=0.02, gmic_beta=10 ** -4.5)
 reg('ddr_idx66_c16_448', DDR_448, 'indexer', 'size448', 'indexer c16, image at 448 px', scales=[66],
     positions='free', **C16)
 reg('ddr_idx66_c16_ev_448', DDR_448, 'indexer', 'size448', 'indexer c16, evidence head, image at 448 px',

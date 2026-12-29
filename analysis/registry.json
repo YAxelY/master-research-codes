@@ -679,5 +679,24 @@
    "ddr_base448,ddr_idx66_c16_448,ddr_ips66_448"
   ],
   "outputs": "{out}"
+ },
+ "plain-maps-gmic": {
+  "description": "plain maps of the GMIC-style control (indexer trained by the grade): attention, kept patches and indexer score, place AUC as plain-maps",
+  "needs": [
+   "artifacts/ddr_idx66_c16_448_gmic/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_plain_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_idx66_c16_448_gmic"
+  ],
+  "outputs": "{out}"
  }
 }

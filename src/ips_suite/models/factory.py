@@ -12,6 +12,7 @@ from ips_suite.models.reference import BaselineNet, MILNet
 from ips_suite.models.selector import SelectorNet
 from ips_suite.models.support import SupportNet
 from ips_suite.models.count import CountNet
+from ips_suite.models.gmic import GMICNet
 
 
 def build_model(conf, device):
@@ -29,6 +30,8 @@ def build_model(conf, device):
         return MILNet(conf, device).to(device)
     if conf.model == 'count':
         return CountNet(conf, device).to(device)
+    if conf.model == 'gmic':
+        return GMICNet(conf, device).to(device)
     raise ValueError(conf.model)
 
 
@@ -47,6 +50,11 @@ def cost_report(conf, net, verbose=True):
         s = int(conf.get('baseline_size', conf.img_size)) ** 2
         c.update(n_candidates=0, explore_px=0, explore_encoded_px=0,
                  exploit_px_max=s, patch_bytes=0, feature_maps='')
+    elif conf.model == 'gmic':
+        # the global network reads the whole image; K crops enter the local network
+        c.update(n_candidates=0, explore_px=hw, explore_encoded_px=hw,
+                 exploit_px_max=int(hw + net.K * net.crop ** 2), patch_bytes=0,
+                 feature_maps=f"{net.crop}px crops x {net.K}")
     elif conf.model == 'support':
         # the scorer reads every pixel; no candidate enters the encoder to
         # select; the windows encoded with gradient vary per image, up to
@@ -116,7 +124,7 @@ def efficiency_profile(conf, net):
     img = torch.randn(conf.n_chan_in, conf.img_size, conf.img_size, device=device)
     try:
         with torch.no_grad():
-            if conf.model in ('baseline', 'mil', 'support', 'count'):
+            if conf.model in ('baseline', 'mil', 'support', 'count', 'gmic'):
                 with FlopCounterMode(display=False) as fc:
                     net(img.unsqueeze(0))
                 out['gflops_infer'] = fc.get_total_flops() / 1e9

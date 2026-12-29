@@ -68,7 +68,7 @@ def post_training(net, conf, criterion, ds_val, ds_test, tag=''):
     jobs = []
     if is_sel and conf.get('selection', 'attention') == 'attention':
         jobs.append(('selection_test', lambda: selection_study(net, ds_test, conf, device, criterion)))
-    if conf.model not in ('baseline', 'count'):   # selectors and MIL (its top-M by attention)
+    if conf.model not in ('baseline', 'count', 'gmic'):   # selectors and MIL (its top-M by attention)
         jobs += [('lesions_test', lambda: lesion_study(net, ds_test, conf, device, split='test', given=g_test)),
                  ('lesions_val', lambda: lesion_study(net, ds_val, conf, device, split='val', given=g_val))]
     if conf.model == 'support':

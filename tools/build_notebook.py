@@ -31,7 +31,7 @@ MODULE_ORDER = [
     '__init__',
     'config/__init__', 'config/environment', 'config/experiments',
     'data/__init__', 'data/tiling', 'data/datasets',
-    'models/__init__', 'models/encoder', 'models/attention', 'models/descriptors', 'models/evidence', 'models/severity', 'models/selector', 'models/indexer', 'models/support', 'models/count',
+    'models/__init__', 'models/encoder', 'models/attention', 'models/descriptors', 'models/evidence', 'models/severity', 'models/selector', 'models/indexer', 'models/support', 'models/count', 'models/gmic',
     'models/cascade', 'models/reference', 'models/batching', 'models/factory',
     'training/__init__', 'training/schedule', 'training/profiler', 'training/epoch',
     'training/hub', 'training/warmstart', 'training/runner',
