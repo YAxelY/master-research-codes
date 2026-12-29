@@ -299,6 +299,13 @@ reg('ddr_idx66_c16_448_ft', WARM, 'indexer', 'warmstart', 'indexer c16, 448 px, 
 # idx_tile only.
 reg('ddr_idx66_c16_448_t256', DDR_448, 'indexer', 'tiled', 'indexer c16, 448 px, tiled indexer',
     scales=[66], positions='free', idx_tile=256, **C16)
+# Exact backward through the statistics (2026-12-29, own-work/designs/2026-12-29_tiled-exact)
+reg('ddr_idx66_c16_448_t256x', DDR_448, 'indexer', 'tiled', 'indexer c16, 448 px, tiled, exact gradient',
+    scales=[66], positions='free', idx_tile=256, idx_tile_grad='exact', **C16)
+# c16 with 128 px patches at 896 px (2026-12-29): IPS 128 x 10 matched the full image on the cluster.
+# Spacing scaled with the patch (24 px for 66 px -> 48 px for 128 px).
+reg('ddr_idx128_c16', DDR_BASE, 'indexer', 'patch128', 'indexer c16, patches of 128 px',
+    scales=[128], positions='free', **dict(C16, nms_px=48))
 # GMIC-style control (2026-12-28, own-work/designs/2026-12-28_gmic-control): the
 # same indexer trained by the grade (top-t pooled saliency per grade step, BCE,
 # after GMIC arXiv:2002.07613) instead of distillation; differs from

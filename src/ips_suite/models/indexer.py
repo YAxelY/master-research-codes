@@ -171,7 +171,11 @@ class Indexer(nn.Module):
             if isinstance(m, nn.BatchNorm2d):
                 if stats is not None:
                     mean, var = stats[i][0], stats[i][1]
-                    x = F.batch_norm(x, mean, var, m.weight, m.bias, False, 0.0, m.eps)
+                    if mean.requires_grad or var.requires_grad:   # exact backward: stats are leaves
+                        v = lambda t: t.view(1, -1, 1, 1)
+                        x = (x - v(mean)) * torch.rsqrt(v(var) + m.eps) * v(m.weight) + v(m.bias)
+                    else:
+                        x = F.batch_norm(x, mean, var, m.weight, m.bias, False, 0.0, m.eps)
                 else:
                     x = m(x)
                 i += 1
@@ -226,13 +230,15 @@ class Indexer(nn.Module):
                 continue
             tot = sq = 0.0
             n = 0
+            dt = torch.float32
             for b, _, _ in self.tiles(img, tile, upto=u, stats=stats):
+                dt = b.dtype
                 b = b.double()
                 tot = tot + b.sum((1, 2))
                 sq = sq + (b * b).sum((1, 2))
                 n += b.shape[1] * b.shape[2]
             mean = tot / n
-            stats.append(((mean).float(), (sq / n - mean * mean).clamp_min(0).float(), n))
+            stats.append((mean.to(dt), (sq / n - mean * mean).clamp_min(0).to(dt), n))
         return stats
 
     def window_scores(self, img, cells, stats):
@@ -258,6 +264,34 @@ class Indexer(nn.Module):
         order = torch.tensor([i for idx, _ in parts for i in idx], device=dev)
         vals = torch.cat([v for _, v in parts])
         return vals[torch.argsort(order)]
+
+    def stats_backward(self, img, tile, stats, grads):
+        """Exact backward through the whole-image BatchNorm statistics
+        (design 2026-12-29_tiled-exact). `grads` [(dL/dmean, dL/dvar), ...] are
+        the gradients of the window loss with the statistics held constant.
+        From the last BatchNorm to the first, a tiled pass up to that layer
+        backpropagates the tile's share of its statistics,
+            mean = sum x / n,  var = sum x^2 / n - mean^2,
+        into the parameters (accumulated in .grad) and into the statistics of
+        the earlier layers, whose gradients are completed before their turn.
+        Peak memory: one tile, as the forward passes."""
+        bn_u = [u for u, m in enumerate(self.body) if isinstance(m, nn.BatchNorm2d)]
+        g = [[gm.detach().clone(), gv.detach().clone()] for gm, gv in grads]
+        with torch.enable_grad():
+            for l in reversed(range(len(bn_u))):
+                gm, gv = g[l]
+                mean, _, n = stats[l]
+                a = ((gm - 2 * mean * gv) / n).view(-1, 1, 1)
+                b = (gv / n).view(-1, 1, 1)
+                leaves = [(stats[k][0].detach().clone().requires_grad_(),
+                           stats[k][1].detach().clone().requires_grad_()) for k in range(l)]
+                for blk, _, _ in self.tiles(img, tile, upto=bn_u[l], stats=leaves):
+                    (a * blk + b * blk * blk).sum().backward()
+                for k, (lm, lv) in enumerate(leaves):
+                    if lm.grad is not None:
+                        g[k][0] += lm.grad
+                    if lv.grad is not None:
+                        g[k][1] += lv.grad
 
     @torch.no_grad()
     def update_running_stats(self, stats):
@@ -297,6 +331,9 @@ class IndexerNet(SelectorNet):
                 raise ValueError(f"idx_tile {self.tile}: a multiple of the cell ({self.indexer.cell} px)")
             if self.glance or conf.get('summary') is not None or self.idx_train != 'distill':
                 raise ValueError("idx_tile: not with glance, summary or the grade-trained indexer")
+        self.tile_grad = conf.get('idx_tile_grad', 'approx')
+        if self.tile_grad not in ('approx', 'exact'):
+            raise ValueError(f"idx_tile_grad: {self.tile_grad}")
         if self.idx_train == 'grade' and (self.glance or conf.get('summary') is not None):
             raise ValueError("idx_train 'grade': not with glance or summary")
         self.summary = conf.get('summary')
@@ -528,12 +565,21 @@ class IndexerNet(SelectorNet):
                 shape = (self.indexer.out_len(H, L), self.indexer.out_len(W, L))
                 cells = self.cells_of(allrc, shape)
                 stats = self.indexer.batch_stats(img, self.tile)
-                q = F.log_softmax(self.indexer.window_scores(img, cells, stats).float(), 0)
+                if self.tile_grad == 'exact':    # statistics as leaves, then their backward
+                    use = [(m.clone().requires_grad_(), v.clone().requires_grad_()) for m, v, _ in stats]
+                else:
+                    use = stats
+                q = F.log_softmax(self.indexer.window_scores(img, cells, use).float(), 0)
                 self.indexer.update_running_stats(stats)
                 loss = F.kl_div(q, F.softmax(target.float(), 0), reduction='sum')
                 self._kl.append(float(loss.detach()))
                 self.idx_opt.zero_grad(set_to_none=True)
                 loss.backward()
+                if self.tile_grad == 'exact':
+                    self.indexer.stats_backward(img, self.tile, stats,
+                                                [(m.grad if m.grad is not None else torch.zeros_like(m),
+                                                  v.grad if v.grad is not None else torch.zeros_like(v))
+                                                 for m, v in use])
                 self.idx_opt.step()
                 self.idx_opt.zero_grad(set_to_none=True)
                 return
