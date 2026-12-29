@@ -698,5 +698,46 @@
    "ddr_idx66_c16_448_gmic"
   ],
   "outputs": "{out}"
+ },
+ "plain-maps-gmicnet": {
+  "description": "plain maps of GMIC trained on DDR (ddr_gmic_448): its saliency map by cells and its K crops, place AUC as plain-maps",
+  "needs": [
+   "artifacts/ddr_gmic_448/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_plain_maps.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_gmic_448"
+  ],
+  "outputs": "{out}"
+ },
+ "hiding-gmic": {
+  "description": "hiding check for GMIC trained on DDR at 448 px: ten 66 px squares on its saliency map, hidden in the image, whole model rerun",
+  "needs": [
+   "artifacts/ddr_gmic_448/checkpoints",
+   "results/ddr_gmic_448/experiments"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_hiding.py",
+   "--artifacts",
+   "{artifacts}",
+   "--results",
+   "{results}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_gmic_448"
+  ],
+  "outputs": "{out}"
  }
 }

@@ -7,6 +7,7 @@
 Every model names its ten regions of 66 px, its explanation:
   patch models   the patches they selected
   full image     the ten separate 66 px squares with the most Grad-CAM mass
+  GMIC           the same squares on its own saliency map (GMICNet.explain)
 
 1. Right place (annotated images): share of the regions that touch a lesion,
    chance being the same share over all squares of the 66 px grid, and the
@@ -109,7 +110,8 @@ class Trained:
     def __init__(self, name, seed, artifacts):
         self.name = name
         self.conf, self.net = load_trained(name, seed, artifacts)
-        self.full = self.conf.model == 'baseline'
+        self.gmic = self.conf.model == 'gmic'
+        self.full = self.conf.model == 'baseline' or self.gmic
         self.zero_maps = 0
 
     def _select(self, img):
@@ -127,7 +129,7 @@ class Trained:
     def explain(self, img):
         """(regions (n, 2), probabilities on the intact image)."""
         if self.full:
-            cam, _ = gradcam_one(self.net, self.conf, img)
+            cam = self.net.explain(img)[0] if self.gmic else gradcam_one(self.net, self.conf, img)[0]
             self.zero_maps += int(cam.max() <= 0)
             return top_squares(cam), self.probs(img)
         with torch.no_grad():

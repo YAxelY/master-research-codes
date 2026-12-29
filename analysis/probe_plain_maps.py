@@ -12,6 +12,9 @@ the explanations these models have:
                              the others), and the attention weights of the
                              patches the model kept ('kept')
   indexer models    also 'index': the indexer's score at the patch centre
+  GMIC              'saliency': its summed normalised saliency maps (GMICNet.explain),
+                    one value per cell as Grad-CAM; 'kept': its K crops with
+                    their gated-attention weights
 
 AUC: regions touching a lesion against the others, per image, mean with a
 bootstrap interval over the images. Amount: Spearman between the map's mass on
@@ -67,6 +70,12 @@ def regions(net, conf, img):
         cam, _ = gradcam_one(net, conf, img)
         m, rc, c = cell_means(cam)
         return {'gradcam': (rc, m.ravel(), c)}, float(m.sum())
+    if conf.model == 'gmic':
+        cam, _ = net.explain(img)
+        m, rc, c = cell_means(cam)
+        rows, w = net.coords_rows()
+        return {'saliency': (rc, m.ravel(), c),
+                'kept': (rows[0][:, 1:], w[0], net.crop)}, float(m.sum())
     net.eval()
     p = net.spec.sizes[0]
     with torch.no_grad():

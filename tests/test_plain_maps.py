@@ -73,3 +73,16 @@ def test_study_gives_high_auc_when_the_map_is_the_mask():
     finally:
         pm.regions = orig
     assert res['place_auc']['any']['gradcam']['mean'] > 0.99 and len(rows) == 3
+
+
+def test_regions_of_gmic():
+    """GMIC: its saliency map by cells, and its K crops with attention weights summing to 1."""
+    conf, net = model('ddr_gmic_448')
+    img = torch.randn(3, 448, 448, generator=torch.Generator().manual_seed(2))
+    reg, mass = pm.regions(net, conf, img)
+    assert set(reg) == {'saliency', 'kept'} and np.isfinite(mass)
+    rc, val, size = reg['saliency']
+    assert rc.shape == (196, 2) and size == 32 and 0 <= val.min() and val.max() <= 1
+    rc, w, size = reg['kept']
+    assert rc.shape == (conf.gmic_K, 2) and size == conf.gmic_crop and abs(w.sum() - 1) < 1e-4
+    assert rc.min() >= 0 and rc.max() + size <= 448

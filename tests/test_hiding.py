@@ -137,3 +137,19 @@ def test_every_kind_of_model_runs(name, tmp_path):
     pr = np.asarray(o['probs'])
     assert pr.shape == (1, 5, 5) and np.allclose(pr.sum(-1), 1, atol=1e-4)
     assert 0 < o['area'][0] <= 10 * 66 * 66 / S ** 2 + 1e-9
+
+
+def test_gmic_runs_and_its_regions_follow_its_saliency(tmp_path):
+    """GMIC is read as the full image: ten squares on its own saliency map,
+    and the whole model (retrieval included) runs again on the hidden image."""
+    torch.manual_seed(0)
+    mod = H.Trained('ddr_gmic_448', 42, tmp_path)
+    assert mod.full and mod.gmic
+    img = torch.nn.functional.interpolate(retina(3)[0][None], size=(448, 448), mode='bilinear', align_corners=False)[0]
+    rc, pr = mod.explain(img)
+    assert rc.shape == (10, 2) and np.allclose(pr.sum(), 1, atol=1e-4)
+    cam = mod.net.explain(img)[0]
+    assert np.array_equal(rc, H.top_squares(cam))
+    o = H.evaluate([mod], [(img, 2, 0)])['ddr_gmic_448']
+    assert np.asarray(o['probs']).shape == (1, 5, 5)
+    assert 0 < o['area'][0] <= 10 * 66 * 66 / 448 ** 2 + 1e-9
