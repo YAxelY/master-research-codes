@@ -52,8 +52,9 @@ def cost_report(conf, net, verbose=True):
                  exploit_px_max=s, patch_bytes=0, feature_maps='')
     elif conf.model == 'gmic':
         # the global network reads the whole image; K crops enter the local network
-        c.update(n_candidates=0, explore_px=hw, explore_encoded_px=hw,
-                 exploit_px_max=int(hw + net.K * net.crop ** 2), patch_bytes=0,
+        g = net.global_px ** 2 if net.global_px else hw
+        c.update(n_candidates=0, explore_px=g, explore_encoded_px=g,
+                 exploit_px_max=int(g + net.K * net.crop ** 2), patch_bytes=0,
                  feature_maps=f"{net.crop}px crops x {net.K}")
     elif conf.model == 'support':
         # the scorer reads every pixel; no candidate enters the encoder to

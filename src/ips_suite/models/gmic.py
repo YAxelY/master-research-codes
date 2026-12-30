@@ -96,6 +96,9 @@ class GMICNet(nn.Module):
         self.crop = int(conf.get('gmic_crop', 66))
         self.top_t = float(conf.get('gmic_top_t', 0.02))
         self.beta = float(conf.get('gmic_beta', 10 ** -4.5))
+        # 0: the global network reads the whole image (the paper); g > 0: a
+        # g x g thumbnail, so the global cost does not grow with the image
+        self.global_px = int(conf.get('gmic_global_px', 0) or 0)
         self.M = self.K
         pre = bool(conf.pretrained)
         self.global_net = _body(_resnet18(pre, conf.n_chan_in))
@@ -125,8 +128,14 @@ class GMICNet(nn.Module):
         out = [imgs[b, :, r:r + p, c:c + p] for b in range(B) for r, c in rc[b].tolist()]
         return torch.stack(out)                                        # (B*K, C, p, p)
 
+    def global_input(self, imgs):
+        g = self.global_px
+        if not g or g == imgs.shape[-1]:
+            return imgs
+        return F.interpolate(imgs, size=(g, g), mode='bilinear', align_corners=False, antialias=True)
+
     def parts(self, imgs):
-        h_g = self.global_net(imgs)                                    # (B, 512, h, w)
+        h_g = self.global_net(self.global_input(imgs))                 # (B, 512, h, w)
         A = torch.sigmoid(self.saliency(h_g))                          # (B, C-1, h, w)
         y_g = top_t_mean(A, self.top_t)
         rc = retrieve(A.detach(), imgs.shape[-1], self.crop, self.K)

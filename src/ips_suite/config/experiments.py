@@ -268,6 +268,10 @@ reg('ddr_base448_sev', DDR_BASE, 'baseline', 'severity', 'full image 448 px, sev
 DDR_448 = dict(DDR_BASE, img_size=448)
 reg('ddr_gmic_448', DDR_448, 'gmic', 'gmic', 'GMIC (Shen et al. 2021) trained on DDR, 448 px, K=6 crops of 66 px',
     aggregator='gated', scales=[66], gmic_K=6, gmic_crop=66, gmic_top_t=0.02, gmic_beta=10 ** -4.5)
+# GMIC with its global network on a fixed 224 px thumbnail (2026-12-30, own-work/designs/2026-12-30_gmic-thumb):
+# crops still cut from the 448 px image; one change, a test of O1 on top of GMIC
+reg('ddr_gmic_448_g224', DDR_448, 'gmic', 'gmic', 'GMIC, 448 px, global network on a 224 px thumbnail, K=6 crops of 66 px',
+    aggregator='gated', scales=[66], gmic_K=6, gmic_crop=66, gmic_top_t=0.02, gmic_beta=10 ** -4.5, gmic_global_px=224)
 reg('ddr_idx66_c16_448', DDR_448, 'indexer', 'size448', 'indexer c16, image at 448 px', scales=[66],
     positions='free', **C16)
 reg('ddr_idx66_c16_ev_448', DDR_448, 'indexer', 'size448', 'indexer c16, evidence head, image at 448 px',
