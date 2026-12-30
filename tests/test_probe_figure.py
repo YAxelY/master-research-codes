@@ -47,3 +47,34 @@ def test_draw_writes_the_figure(tmp_path):
                     'b': dict(regions=[[1, 1]], size=8, map=None, pred=0, crops=None, crop=8)}}
     PF.draw({'x': e, 'y': e}, ['a', 'b'], {'a': 'A', 'b': 'B'}, tmp_path / 'figure')
     assert (tmp_path / 'figure.png').stat().st_size > 1000 and (tmp_path / 'figure.pdf').exists()
+
+
+def test_resize_takes_maps_and_colour_images():
+    assert PF.resize(np.ones((896, 896)), 448).shape == (448, 448)
+    rgb = np.random.rand(896, 896, 3)
+    out = PF.resize(rgb.transpose(2, 0, 1), 448).transpose(1, 2, 0)
+    assert out.shape == (448, 448, 3) and np.allclose(out.mean((0, 1)), rgb.mean((0, 1)), atol=1e-3)
+
+
+def test_full_image_model_reading_896_is_drawn_at_448(tmp_path, monkeypatch):
+    """ddr_base448 reads 896 px images: its image, mask and regions are scaled to the display size."""
+    torch.manual_seed(0)
+    mod = H.Trained('ddr_base448', 42, tmp_path)
+    S = mod.conf.img_size
+    img = torch.randn(3, S, S, generator=torch.Generator().manual_seed(0))
+    ds = SimpleNamespace(items=[(Path('a.jpg'), 3)], __getitem__=None)
+
+    class DS:
+        items = [(Path('a.jpg'), 3)]
+
+        def __getitem__(self, i):
+            return img, 3
+    monkeypatch.setattr(PF, 'dataset', lambda conf, split: DS())
+    monkeypatch.setattr(PF, '_ddr_lesion_index', lambda conf: {'a': {}})
+    monkeypatch.setattr(PF, '_lesion_masks', lambda ds, conf, i, les: {'any': np.eye(S, dtype=bool)})
+    res = PF.study([mod], ['a'], 448)
+    e = res['a']
+    assert e['rgb'].shape == (448, 448, 3) and e['mask'].shape == (448, 448)
+    m = e['models']['ddr_base448']
+    assert m['map'].shape == (448, 448) and m['size'] == round(66 * 448 / S)
+    assert max(max(r) for r in m['regions']) + m['size'] <= 448

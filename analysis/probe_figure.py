@@ -41,8 +41,11 @@ def pick(ds, les, n):
 
 
 def resize(m, S):
-    t = torch.as_tensor(np.asarray(m, np.float32))[None, None]
-    return torch.nn.functional.interpolate(t, size=(S, S), mode='bilinear', align_corners=False)[0, 0].numpy()
+    """(H, W) or (C, H, W) array -> the same at S x S, bilinear."""
+    a = np.asarray(m, np.float32)
+    t = torch.as_tensor(a if a.ndim == 3 else a[None])[None]
+    out = torch.nn.functional.interpolate(t, size=(S, S), mode='bilinear', align_corners=False)[0].numpy()
+    return out if a.ndim == 3 else out[0]
 
 
 def rgb_of(img):
@@ -121,7 +124,10 @@ def draw(res, names, labels, path):
             a.text(4, 16, f"pred {m['pred']}", color='white', fontsize=7)
             if r == 0:
                 a.set_title(labels[n], fontsize=8)
+    S = next(iter(res.values()))['rgb'].shape[0]
     for a in ax.ravel():
+        a.set_xlim(0, S)
+        a.set_ylim(S, 0)
         a.set_xticks([])
         a.set_yticks([])
     fig.tight_layout(pad=0.2)
