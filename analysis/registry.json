@@ -739,5 +739,29 @@
    "ddr_gmic_448"
   ],
   "outputs": "{out}"
+ },
+ "figure-448": {
+  "description": "qualitative figure of the paper: ten regions and maps of the full image, IPS, c16 and GMIC at 448 px on 4 annotated test images",
+  "needs": [
+   "artifacts/ddr_base448/checkpoints",
+   "artifacts/ddr_ips66_448/checkpoints",
+   "artifacts/ddr_idx66_c16_448/checkpoints",
+   "artifacts/ddr_gmic_448/checkpoints"
+  ],
+  "gpu": true,
+  "datasets": true,
+  "command": [
+   "{python}",
+   "analysis/probe_figure.py",
+   "--artifacts",
+   "{artifacts}",
+   "--out",
+   "{out}",
+   "--runs",
+   "ddr_base448,ddr_ips66_448,ddr_idx66_c16_448,ddr_gmic_448",
+   "--n",
+   "4"
+  ],
+  "outputs": "{out}"
  }
 }

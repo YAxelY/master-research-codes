@@ -272,8 +272,14 @@ reg('ddr_gmic_448', DDR_448, 'gmic', 'gmic', 'GMIC (Shen et al. 2021) trained on
 # crops still cut from the 448 px image; one change, a test of O1 on top of GMIC
 reg('ddr_gmic_448_g224', DDR_448, 'gmic', 'gmic', 'GMIC, 448 px, global network on a 224 px thumbnail, K=6 crops of 66 px',
     aggregator='gated', scales=[66], gmic_K=6, gmic_crop=66, gmic_top_t=0.02, gmic_beta=10 ** -4.5, gmic_global_px=224)
+# Paper completion (2026-12-30): GMIC at 896 px (same crops), and the ablation of
+# the random distillation positions (n_explore = 0) for c16 at 448 px
+reg('ddr_gmic_896', DDR_BASE, 'gmic', 'gmic', 'GMIC trained on DDR, 896 px, K=6 crops of 66 px',
+    aggregator='gated', scales=[66], gmic_K=6, gmic_crop=66, gmic_top_t=0.02, gmic_beta=10 ** -4.5)
 reg('ddr_idx66_c16_448', DDR_448, 'indexer', 'size448', 'indexer c16, image at 448 px', scales=[66],
     positions='free', **C16)
+reg('ddr_idx66_c16_448_ne0', DDR_448, 'indexer', 'size448', 'indexer c16, 448 px, no random distillation positions',
+    scales=[66], positions='free', **dict(C16, n_explore=0))
 reg('ddr_idx66_c16_ev_448', DDR_448, 'indexer', 'size448', 'indexer c16, evidence head, image at 448 px',
     scales=[66], positions='free', evidence=8, **C16)
 reg('ddr_ips66_448', DDR_448, 'selector', 'size448', 'IPS 66, image at 448 px', scales=[66])
